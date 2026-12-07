@@ -48,7 +48,24 @@
  */
 import { Service } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
-import { deepFreeze, freezeMessage } from "@deepseek-ai/dsh-llm";
+import { freezeMessage } from "@deepseek-ai/dsh-llm";
+
+/**
+ * 深冻结（自实现，不 import）。
+ *
+ * 为什么不用现成的：`deepFreeze` 在 rc.3 的 `@deepseek-ai/dsh-util-values`，
+ * 在 rc.8 的 `@deepseek-ai/dsh-llm`——**两版位置不同**。import 错的位置
+ * 会让整个插件 import 失败，而 DSH 把这种失败收进 diagnostics 不打 stderr
+ * ⇒ 插件静默不挂上（2026-12-07 踩过：连续 4 次重启都没生效才定位到）。
+ *
+ * 本插件只需要冻结一层配置对象，自己实现没有版本耦合。
+ */
+function deepFreeze(value) {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.keys(value)) deepFreeze(value[key]);
+  return value;
+}
 
 /** 只处理这个来源的注入。 */
 const TARGET_SOURCE_KIND = "plugin:dsh-evolve";
@@ -206,8 +223,19 @@ export class InjectionDedupe extends Service {
   config;
 
   constructor(ctx, config = {}) {
-    super(ctx);
+    // Service 基类的第二参数是**服务名**（不是 config）——漏掉它会让
+    // ctx.reflect.provide(undefined, ...) 抛错，插件静默不挂上。
+    // 参考 @deepseek-ai/dsh-compaction-tool-result-pruner 的写法。
+    super(ctx, "injectionDedupe");
     this.config = resolveConfig(config);
+    // 加载即打一条日志——确认插件真被挂上（生产验证的唯一凭据）。
+    // 教训（2026-12-07）：插件 import 失败时 DSH 把错误收进 diagnostics，
+    // 不打 stderr ⇒ 插件静默不挂上，连续 4 次重启都没生效才发现。
+    // 所以这条日志是必须的：没有它就等于没挂。
+    ctx.logger?.info?.(
+      `injection-dedupe loaded (enabled=${this.config.enabled}, ` +
+      `maxReplacementsPerStep=${this.config.maxReplacementsPerStep})`
+    );
     if (!this.config.enabled) return;
     // 挂在 agent/pre-step：evolve 也是 pre-step 注册，本插件在它之后跑，
     // 这样本轮新注入的重复项也能被看到。
@@ -217,11 +245,17 @@ export class InjectionDedupe extends Service {
       const session = payload?.agent?.session;
       if (!session) return decision;
       try {
-        dedupeSession(session, {
+        const result = dedupeSession(session, {
           maxReplacementsPerStep: this.config.maxReplacementsPerStep,
           minDuplicateGroups: this.config.minDuplicateGroups,
           onWarn: (message) => ctx.logger?.warn?.(message)
         });
+        if (result.replaced > 0) {
+          ctx.logger?.info?.(
+            `injection-dedupe: replaced ${result.replaced} duplicate injections ` +
+            `(groups=${result.groups}, charsRemoved=${result.charsRemoved})`
+          );
+        }
       } catch (error) {
         // 去重是优化，不是正确性要求——失败不许影响回合。
         ctx.logger?.warn?.(`injection-dedupe: ${error?.message ?? error}`);
