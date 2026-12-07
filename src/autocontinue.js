@@ -62,6 +62,15 @@ const SHORT_PATTERNS = [
   /限流|频率限制/,
   /上游负载|资源不足|饱和/,
   /too many requests/i,
+  // 2026-12-07：订阅渠道的并发槽位耗尽。llmapi.pro 的硬并发是 4
+  // （响应头 x-llmapi-concurrency-limit: 4），满了时上游的文案是
+  // "Service remained busy until the capacity wait deadline"。
+  // 这类错误不含 429/rate-limit 字样 → 原来落进 classifyFailure 的 null 盲区
+  // → 桥不重试、不等待、也不 fallback → 回合直接失败、会话静默。
+  /remained busy/i,
+  /capacity wait deadline/i,
+  /concurrency limit/i,
+  /subscription concurrency/i,
 ];
 
 /** 从错误文本解析「什么时候该再试」。返回 { at: Date } 或 { inMs } 或 null。 */
