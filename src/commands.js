@@ -479,12 +479,18 @@ export class Commands {
   /**
    * rc.7: permissionPresets.current(events)  ·  0.2.1: current(session)
    * 探测式兼容：session 形式失败时退回 events 形式。
+   *
+   * 2026-12-07 修：rc.3 移除了 `Session.events` getter，原来的
+   * `session.events` 在 rc.3 下是 `undefined` → 传给 service.current() 会静默
+   * 返回空结果（不抛错，所以外层的 try/catch 也救不了）。改为用
+   * `snapshotEvents?.()` 并做存在性判断。
    */
   #modeCurrent(service, session) {
     try {
       return service.current(session);
     } catch {
-      return service.current(session.events);
+      const events = session?.snapshotEvents?.() ?? session?.events ?? [];
+      return service.current(events);
     }
   }
 
@@ -648,7 +654,10 @@ export class Commands {
   // ---------------------------------------------------------------- /preset
 
   #sessionIsBlank(session) {
-    return !(session.events ?? []).some((e) => e.type === 'turn/start' || e.type === 'user/message');
+    // 2026-12-07 修：rc.3 移除了 `Session.events` getter，原来的
+    // `session.events ?? []` 在 rc.3 下恒为 [] → 任何会话都被判为"空白"。
+    const events = session?.snapshotEvents?.() ?? session?.events ?? [];
+    return !events.some((e) => e.type === 'turn/start' || e.type === 'user/message');
   }
 
   #currentPreset(agent) {
@@ -656,7 +665,8 @@ export class Commands {
       const live = this.agentPresets.composedPreset(agent.ctx);
       if (live) return live;
     }
-    const events = agent.session?.events ?? [];
+    // 同上：rc.3 下 `agent.session.events` 恒为 undefined。
+    const events = agent.session?.snapshotEvents?.() ?? agent.session?.events ?? [];
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'agent-preset/selected') return events[i].data.agentPreset;
     }

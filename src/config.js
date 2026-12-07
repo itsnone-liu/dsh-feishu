@@ -107,11 +107,17 @@ const DEFAULTS = {
   fallbackPrimary: 'glm-coding/glm-5.3',
   /** 备用模型（须已在 dsh settings.yaml providers 里配好）。 */
   fallbackBackup: 'codex-gpt/gpt-6-luna',
-  /** 探测主模型恢复用的最小请求（同 key 同窗口，1 token 消耗可忽略）。 */
+  /** 探测主模型恢复用的最小请求（同 key 同窗口，1 token 消耗可忽略）。
+   *
+   *  2026-12-07 修：model 原为 'glm-5-turbo'，探的是**另一个模型**的额度窗口，
+   *  主模型 glm-5.3 恢复了也探不出来 → 'fallback exited' 自 2026-10-28 起再未
+   *  出现过，会话永远停在备用模型上。探针必须探**主模型自己**。
+   *  （cordis.patch.yml 里 glm-5-turbo 已标注为"历史遗留模型 id，
+   *  contextWindow 200000 未经验证"。） */
   fallbackProbe: {
     url: 'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',
     apiKeyEnv: 'GLM_API_KEY',
-    model: 'glm-5-turbo',
+    model: 'glm-5.3',
   },
   /** 额外手动快切目标：/命令名 → 'provider/model'（须已在 dsh settings.yaml
    *  providers 里配好）。与 /gpt 同语义：手动模式，/glm 或 /auto 恢复。 */

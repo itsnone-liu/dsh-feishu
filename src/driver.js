@@ -28,9 +28,26 @@ export class SessionDriver {
     this.defaultOverride = null; // { provider, model } | null
   }
 
-  /** The model a persisted session last ran with (request/context fold), for resume. */
+  /** The model a persisted session last ran with (request/context fold), for resume.
+   *
+   *  2026-12-07 修：DSH 0.2.1-rc.3 移除了 `Session.events` getter（0.1.0-rc.7 有
+   *  `get events()`）。这里读的是 `session.events ?? []` → 恒为 `undefined` → `[]`
+   *  → 循环不执行 → 恒返回 null → resume 时 `sel.current` 永远保留不了会话上次
+   *  用的模型，一律落回 config.json 的 provider/model（glm-coding/glm-5.3）。
+   *  后果：桥一重启，用户手动 `/model claude-fable-5-2` 就被丢回 GLM；若 GLM
+   *  窗口已满 → 又触发 fallback 切 GPT → 反复循环（12-07 一天内 3 次）。
+   *
+   *  rc.3 的正解是 `session.requestContext()`：request/context 事件的折叠结果，
+   *  未标 deprecated，返回值正是本函数要的 { provider, model }。
+   *  `snapshotEvents()` 在 rc.3 已标 @deprecated（架构说明
+   *  2026-09-09-deprecate-synchronous-session-event-reads.md），不作为首选。 */
   static lastModelOf(session) {
-    const events = session.events ?? [];
+    const ctx = session?.requestContext?.();
+    if (ctx?.provider && ctx?.model) {
+      return { provider: ctx.provider, model: ctx.model };
+    }
+    // 兼容仍带 `events` 的旧运行时（rc.7）
+    const events = session?.events ?? [];
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'request/context' && events[i].data?.provider && events[i].data?.model) {
         return { provider: events[i].data.provider, model: events[i].data.model };
