@@ -236,6 +236,9 @@ export class InjectionDedupe extends Service {
       `injection-dedupe loaded (enabled=${this.config.enabled}, ` +
       `maxReplacementsPerStep=${this.config.maxReplacementsPerStep})`
     );
+    // console.log 走 stdout → journald，是"插件确实挂上了"的决定性证据
+    // （ctx.logger 的输出去向未验证，不能只靠它）。
+    console.log("[injection-dedupe] plugin loaded");
     if (!this.config.enabled) return;
     // 挂在 agent/pre-step：evolve 也是 pre-step 注册，本插件在它之后跑，
     // 这样本轮新注入的重复项也能被看到。
