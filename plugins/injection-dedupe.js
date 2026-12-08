@@ -177,7 +177,13 @@ function detectReplaceFields(session, seq, message) {
   return "unknown";
 }
 
-/** 被替换掉的注入留下的占位文本。 */
+/**
+ * 被替换掉的注入留下的占位文本。
+ *
+ * ⚠️ 这个文本**必须与任何真实记忆内容都不可能相同**——它是"已去重"的标记，
+ * 不是记忆。而且它**不参与去重分组**（见 dedupeSession 里的排除），
+ * 否则占位文本会互相"重复"，永不收敛。
+ */
 const REPLACEMENT_TEXT = "[重复的记忆注入已合并，见最近一次注入]";
 
 /** 取单个事件（兼容两版）。 */
@@ -254,9 +260,21 @@ export class InjectionDedupe extends Service {
           onWarn: (message) => ctx.logger?.warn?.(message)
         });
         if (result.replaced > 0) {
+          // 2026-12-07 修审阅 #5：验收指标要换。
+          //
+          // 旧指标是"replace 次数"——但**空转的 replace 也计数**（占位文本互相
+          // 替换），实测 2461 次里有 2450 次是空转，真正消除重复的只有 11 次。
+          // 所以现在报两个数：
+          //   replaced  —— 本次真的消除了多少条重复注入（幂等后才有意义）
+          //   charsRemoved —— 省下的字符数（≈ 省下的 token）
+          // 而且**幂等**是第一前提：第二轮必须是 0。
           ctx.logger?.info?.(
             `injection-dedupe: replaced ${result.replaced} duplicate injections ` +
             `(groups=${result.groups}, charsRemoved=${result.charsRemoved})`
+          );
+          console.log(
+            `[injection-dedupe] replaced=${result.replaced} groups=${result.groups} ` +
+            `charsRemoved=${result.charsRemoved}`
           );
         }
       } catch (error) {
@@ -291,6 +309,15 @@ export function dedupeSession(session, options = {}) {
     if (source.kind !== TARGET_SOURCE_KIND) continue;
     const text = textOf(message);
     if (!text) continue;
+    // 2026-12-07 修审阅 #5（幂等）：**占位文本不参与分组**。
+    //
+    // 旧实现把占位文本也当普通内容，于是第二轮扫描时 N 条占位文本互相
+    // "重复"，又被替换一轮——**永不收敛**（实测第二轮又替换 3 条）。
+    // 生产数据更严重：2461 次 replace 里 2450 次是占位文本互相替换（空转），
+    // 真正消除重复记忆的只有 11 次。
+    //
+    // 占位文本本身已经表达了"这里曾经有重复"，不需要再去重。
+    if (text === REPLACEMENT_TEXT) continue;
     const key = fingerprint(text);
     if (!key) continue;
       if (!groups.has(key)) groups.set(key, []);

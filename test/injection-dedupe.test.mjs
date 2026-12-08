@@ -155,6 +155,23 @@ test("系统提示（surface node 0）不受影响", () => {
   assert.ok(textsOf(s).includes("SYSTEM PROMPT"), "系统提示必须还在");
 });
 
+test("幂等：连续跑两次去重，第二次必须零替换", () => {
+  // 2026-12-07 修审阅 #5：旧实现**永不收敛**——占位文本被当成重复内容，
+  // 第二轮又互相替换一轮。生产数据：2461 次 replace 里 2450 次是这种空转，
+  // 真正消除重复记忆的只有 11 次。
+  const s = makeSession("session-dedupe-idem-1");
+  const dup = "Relevant memories: 同一个记忆";
+  for (let i = 0; i < 5; i += 1) {
+    s.append("user/message", evolveMessage(dup, `m${i}`), { surfaceOp: "append" });
+  }
+  const first = dedupeSession(s);
+  assert.equal(first.replaced, 4, "第一轮应替换 4 条");
+
+  const second = dedupeSession(s);
+  assert.equal(second.replaced, 0, `第二轮必须零替换，实际 ${second.replaced}`);
+  assert.equal(second.groups, 0, "第二轮不该再发现重复组");
+});
+
 test("maxReplacementsPerStep 生效", () => {
   const s = makeSession("session-dedupe-t6");
   for (let i = 0; i < 10; i += 1) {
