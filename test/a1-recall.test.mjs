@@ -173,7 +173,14 @@ test("配置校验拒绝未知键", () => {
 test("配置默认值正确", () => {
   const c = resolveConfig({});
   assert.equal(c.enabled, true);
-  assert.equal(c.usePlan, true);
+  // 2026-12-10（用户评审 P1 第 4 条）：初始召回**默认不做模型层规划**。
+  //
+  // 方案 §3.4："初始召回优先采用本地检索。主动召回时，主 Agent 已经表达
+  // 查询意图，默认不再额外调用规划模型。" 规划模型带来的额外调用与延迟
+  // 在实测里没有稳定收益（docs/14 §6：分层规划的增量未稳定超过修正后的 BM25）。
+  assert.equal(c.usePlan, false, "初始召回默认应关闭独立模型规划");
+  // 但**可以显式打开** —— 复杂检索仍可按需增强。
+  assert.equal(resolveConfig({ usePlan: true }).usePlan, true, "仍可显式开");
   assert.ok(DEFAULTS.cliPath.includes("cli/recall.mjs"),
     "cliPath 必须是 .mjs 文件（插件用 node 直接跑它，不是 bash 包装）");
   assert.ok(DEFAULTS.learningRoot, "要有 learningRoot（写回注入计数用，不能硬编码）");

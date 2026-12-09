@@ -6,24 +6,23 @@
  * 在 `agent/pre-step` 里，按**当前回合的内容**调 dsh-learning 的分层召回，
  * 把结果作为**本次请求的附加消息**交给 DSH。
  *
- * ## 为什么用 decision.messages 而不是 session.append
+ * ## 关于 decision.messages 的持久化（**2026-12-09 实测纠正**）
  *
- * 第一版写错了（2026-12-09 实测炸了）：
+ * 早期注释说"decision.messages 只活在本次请求里，不写进会话日志"——
+ * **那是错的**。实测（交接文档 §2.2）：
  *
- *   我 `session.append('user/message', {role,content}, {surfaceOp:'append'})`
- *   ⇒ ① 消息缺 `source.kind`，DSH 组装请求时读 `message.source.kind` 得到
- *        undefined ⇒ `Cannot read properties of undefined (reading 'kind')`
- *        ⇒ 整轮 turn/end: error
- *      ② 注入的事件落进了**会话日志**，夹在 step1 和 step2 之间，
- *        成为永久记录 ⇒ 长会话里越堆越多（这正是 evolve 的老毛病）
- *      ③ pre-step **每一步都触发** ⇒ 每一 step 都注入一次
+ *   `dsh-agent-loop/lib/index.js:1067-1072` 会把 decision.messages
+ *   **append 成持久的 user/message**。
  *
- * 正确的做法（学 evolve 的 recall 注入，`dsh-evolve/lib/index.js:1434`）：
- * `agent/pre-step` 返回的 `decision.messages` 追加一条消息 ——
- * 这条消息**只活在本次请求里**，不写进会话日志，也不跨 step 累积。
+ * 所以真实机制是：
  *
- * 这样"新召回的记忆替换失效的工作记忆"是**天然成立**的：
- * 每个 step 只携带**当前**召回结果，没有任何历史残留要清理。
+ *   - 注入**会**落进会话日志与 surface ⇒ 之后每一步都能从历史里看到它
+ *     （这其实**解决**了"记忆只活一步"的问题——第 1 步没注入是另一个原因：
+ *     pre-step 触发时用户消息还没落进 surface，见 textFromClaimed 的注释）
+ *   - 但**同一查询的重复注入**必须去重，否则 25 步的回合堆 25 条一样的记忆
+ *     （实测过：24 条）。这由 `hit.injectedKey` 指纹控制。
+ *   - 而**不同任务之间的旧记忆退出**是另一个问题，由 `a1-workset.js` 解决
+ *     （surface replace：退出工作上下文，但会话日志保持完整）。
  *
  * ## 三臂对照里的位置
  *
@@ -41,6 +40,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { installMemoryTools } from "./memory-tools.js";
 import { installNoteTools } from "./cognition-note.js";
+import { exitStaleWorkset, encodeIds } from "./a1-workset.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -61,8 +61,21 @@ const DEFAULTS = Object.freeze({
   maxRows: 5,
   /** 调 CLI 的超时。 */
   timeoutMs: 90_000,
-  /** 是否让模型做层规划（A1 的核心，默认开）。 */
-  usePlan: true,
+  /**
+   * 是否让模型做层规划。
+   *
+   * 2026-12-10（用户评审 P1 第 4 条）：**默认改为 false**。
+   *
+   * 理由：方案 §3.4 说"初始召回优先采用本地检索。主动召回时，主 Agent
+   * 已经表达查询意图，默认不再额外调用规划模型。"
+   * 初始召回虽然还没有明确意图，但它也只是"猜一个相关查询"——
+   * 本地统一检索（BM25 + 作用域 + 分层）已经够用，规划模型带来的
+   * 是**额外一次模型调用 + 延迟**，而实测（docs/14 §6）分层规划的增量
+   * 并未稳定超过修正后的 BM25 基线。
+   *
+   * 需要时仍可显式开：`usePlan: true`。
+   */
+  usePlan: false,
   /** 机器/项目作用域（空 = 不限）。 */
   machine: "",
   project: "",
@@ -89,6 +102,20 @@ const DEFAULTS = Object.freeze({
   /** 线索 CLI 与单条正文上限。 */
   noteCliPath: "/root/dsh-ws/dsh-learning/cli/note.mjs",
   noteMaxChars: 600,
+  /**
+   * 是否在任务切换时退出旧工作集（用户评审 P0 第 1 条）。
+   *
+   * `decision.messages` 会落盘成持久的 user/message ⇒ 上一段任务的记忆
+   * 不会自己退出上下文。本开关用 DSH 已支持的 surface replace 机制
+   * 把它们替换成占位消息：退出**工作上下文**，但**会话日志保持完整**。
+   *
+   * 默认**关闭** —— 理由见 `a1-workset.js` 的模块注释：
+   * "新任务"的判据只有词面重叠这一个信号，误退的代价
+   * （模型看不见刚召回的记忆）比漏退大，所以要显式开。
+   */
+  worksetExit: false,
+  /** 一次最多替换多少条旧注入。 */
+  worksetMaxReplacements: 20,
 });
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -202,7 +229,10 @@ export function normalizeQuery(raw) {
     .trim();
 }
 
-export async function composeInjection({ session, cache, recallFn, onFreshRecall, claimedMessages }) {
+export async function composeInjection({
+  session, cache, recallFn, onFreshRecall, claimedMessages,
+  onTaskBoundary = null,
+}) {
   // 先用 pre-step 认领的消息（第 1 步只有它有用户输入），再退回会话 surface。
   const query = normalizeQuery(textFromClaimed(claimedMessages) || currentUserText(session));
   if (!query) return null;
@@ -211,8 +241,30 @@ export async function composeInjection({ session, cache, recallFn, onFreshRecall
   let fresh = false;
   if (!hit || hit.query !== query) {
     fresh = true;
+    // 2026-12-10（用户评审 P0 第 1 条）：**旧工作集失去相关性 ⇒ 退出**。
+    //
+    // 必须在**重新召回之后**做：判据是"新召回的认知 id 与旧注入携带的
+    // id 有没有交集"——没有交集就说明旧的已经用不上了。
+    //
+    // ⚠️ 所以顺序是：先召回 → 拿新 id → 再判 → 再退旧 → 再注入新的。
     const recalled = await recallFn(query);
     const rows = recalled?.picked ?? [];
+    const currentIds = rows.map((r) => r.id);
+
+    if (hit && typeof onTaskBoundary === "function") {
+      try {
+        const exit = onTaskBoundary({ session, currentIds });
+        if (exit?.boundary) {
+          console.log(
+            `[a1-recall] 旧工作集退出 retired=${exit.retired} ` +
+            `charsRemoved=${exit.charsRemoved} reason=${exit.reason}`,
+          );
+        }
+      } catch (error) {
+        // 工作集退出是优化，不是正确性要求——失败不许影响召回。
+        console.log(`[a1-recall] 工作集退出失败: ${error?.message ?? error}`);
+      }
+    }
     hit = {
       query,
       rows,
@@ -255,7 +307,10 @@ export async function composeInjection({ session, cache, recallFn, onFreshRecall
     source: {
       kind: A1_SOURCE_KIND,
       form: "notice",
-      summary: `记忆召回注入（${hit.rows.length} 条）`,
+      // ⚠️ summary 是**持久日志字段，不发给模型**（provider 只拿 role+content）。
+      // 这里装认知 id 列表，是"旧工作集是否仍然相关"的判据来源。
+      // 见 a1-workset.js 的 encodeIds/decodeIds。
+      summary: encodeIds(hit.rows.map((r) => r.id)),
     },
   });
 }
@@ -355,6 +410,13 @@ export class A1Recall extends Service {
       recallFn: (q) => this.#recall(q, ctx),
       onFreshRecall: (rows) => this.#markInjected(rows.map((r) => r.id), ctx),
       claimedMessages: payload?.messages,
+      onTaskBoundary: this.config.worksetExit
+        ? (args) => exitStaleWorkset(args.session, {
+          currentIds: args.currentIds,
+          maxReplacements: this.config.worksetMaxReplacements,
+          onWarn: (m) => ctx.logger?.warn?.(m),
+        })
+        : null,
     });
   }
 
@@ -366,7 +428,9 @@ export class A1Recall extends Service {
       "--chars", String(this.config.maxChars),
       "--limit", String(this.config.maxRows),
     ];
-    if (!this.config.usePlan) args.push("--no-plan");
+    // 2026-12-10：CLI 侧默认已改成"不规划"，所以**只有显式开时才加 --plan**。
+    // （之前是反过来：默认规划，关掉才加 --no-plan。）
+    if (this.config.usePlan) args.push("--plan");
     if (this.config.machine) args.push("--machine", this.config.machine);
     if (this.config.project) args.push("--project", this.config.project);
     args.push(query);
@@ -422,6 +486,8 @@ export const Config = z.object({
   noteTools: z.boolean().default(DEFAULTS.noteTools),
   noteCliPath: z.string().default(DEFAULTS.noteCliPath),
   noteMaxChars: z.number().step(1).min(100).default(DEFAULTS.noteMaxChars),
+  worksetExit: z.boolean().default(DEFAULTS.worksetExit),
+  worksetMaxReplacements: z.number().step(1).min(0).default(DEFAULTS.worksetMaxReplacements),
 });
 
 export default A1Recall;
