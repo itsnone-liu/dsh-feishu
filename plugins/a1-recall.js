@@ -68,6 +68,18 @@ const DEFAULTS = Object.freeze({
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
 
+/**
+ * 按 session 对象弱引用存缓存。
+ *
+ * 用 WeakMap 而不是 Map：会话结束后缓存自动释放，不会在长跑进程里
+ * 无限堆积（飞书桥是常驻进程，一个 Map 就是内存泄漏）。
+ */
+class GroupStore {
+  #map = new WeakMap();
+  get(key) { return this.#map.get(key); }
+  set(key, value) { this.#map.set(key, value); return this; }
+}
+
 function resolveConfig(config = {}) {
   for (const key of Object.keys(config)) {
     if (!CONFIG_KEYS.has(key)) {
@@ -117,13 +129,77 @@ function currentUserText(session) {
   return "";
 }
 
+/**
+ * 组装"本次请求应该携带的工作记忆"。
+ *
+ * 抽成独立函数是为了**可测**：这个逻辑里有一个曾经把整个机制废掉的 bug
+ * （见下面 `⚠️` 那段），必须能被回归测试直接打中。
+ *
+ * @returns {Promise<object|null>} createUserMessage 的结果，或 null（没有记忆）
+ */
+export async function composeInjection({ session, cache, recallFn, onFreshRecall }) {
+  const query = currentUserText(session);
+  if (!query) return null;
+
+  let hit = cache.get(session);
+  let fresh = false;
+  if (!hit || hit.query !== query) {
+    fresh = true;
+    const recalled = await recallFn(query);
+    const rows = recalled?.picked ?? [];
+    hit = {
+      query,
+      rows,
+      chars: recalled?.chars ?? 0,
+      tiers: recalled?.tiers ?? {},
+      plan: recalled?.plan ?? null,
+    };
+    cache.set(session, hit);
+    // 只在**真正重新召回**时记"注入"——按步重复计会把数字刷成假的。
+    try { onFreshRecall?.(rows); } catch { /* 计数尽力而为 */ }
+    console.log(
+      `[a1-recall] recall(新) rows=${hit.rows.length} chars=${hit.chars} ` +
+      `tiers=${JSON.stringify(hit.tiers)} plan=${hit.plan?.tier ?? "none"}`,
+    );
+  }
+
+  if (!hit.rows.length) return null;
+  const body = hit.rows.map((r) => `- [${r.kind}] ${r.content}`).join("\n");
+  if (!body) return null;
+
+  console.log(
+    `[a1-recall] inject rows=${hit.rows.length} chars=${hit.chars} ` +
+    `source=${fresh ? "recall" : "cache"}`,
+  );
+
+  // ⚠️ **每一步都必须重新给出这条记忆**。
+  //
+  // 第一版在这里加过一句"内容没变就不再注入"（`if (lastKey === key) return null`），
+  // 那是 `session.append` 时代的思路——消息追加进会话后就一直在，不必重复。
+  // 但改成 `decision.messages` 之后，注入**只属于当次请求**：
+  //   step1 注入 → 模型看到 → step2 因为"key 没变"而 return null
+  //   ⇒ step2 的请求里**根本没有这条记忆**，模型彻底失忆。
+  //
+  // 实测代价：今天所有"2 步 / 3 步"的测量其实是"记忆只在第 1 步可用"。
+  //
+  // 正确做法：召回结果缓存（省 CLI + 模型规划的钱），但**注入本身每步都给**。
+  return createUserMessage({
+    content: [{ type: "text", text: `## 相关记忆\n${body}` }],
+    source: {
+      kind: A1_SOURCE_KIND,
+      form: "notice",
+      summary: `记忆召回注入（${hit.rows.length} 条）`,
+    },
+  });
+}
+
 export class A1Recall extends Service {
   constructor(ctx, config = {}) {
     // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
     super(ctx, "a1Recall");
     this.config = resolveConfig(config);
-    /** 每个会话上一次注入的指纹：内容没变就不重复注入（保护 prompt cache）。 */
-    this.#lastKey = new WeakMap();
+    /** 每个会话的召回缓存（见 #cache 注释）。 */
+    this.#cache = new GroupStore();
     ctx.logger?.info?.(
       `a1-recall loaded (enabled=${this.config.enabled}, db=${this.config.dbPath})`,
     );
@@ -148,44 +224,23 @@ export class A1Recall extends Service {
     });
   }
 
-  /** 每个会话上次注入的指纹。 */
-  #lastKey;
+  /**
+   * 每个会话的**召回缓存**：
+   *   { query, rows, chars, tiers, plan }
+   *
+   * 为什么要有它：`agent/pre-step` **每一步都会触发**。如果每步都调
+   * dsh-learning CLI（还带模型层规划），一次 20 步的回合就要烧 20 次规划。
+   * 而同一个任务里召回结果通常是稳定的 ⇒ 按「当前用户消息」缓存，
+   * 任务没变就复用，任务变了才重新召回。
+   */
+  #cache;
 
   async #buildInjection(session, ctx) {
-    const query = currentUserText(session);
-    if (!query) return null;
-
-    const recalled = await this.#recall(query, ctx);
-    const rows = recalled?.picked ?? [];
-    if (!rows.length) return null;
-
-    const body = rows.map((r) => `- [${r.kind}] ${r.content}`).join("\n");
-    if (!body) return null;
-
-    // 同一会话里内容没变就不重复注入（保护 prompt cache，与 evolve 同策略）。
-    const key = rows.map((r) => r.id).sort().join(",");
-    if (this.#lastKey.get(session) === key) return null;
-    this.#lastKey.set(session, key);
-
-    // 实际注入计数（与"实际运用"分开记录——审阅意见）。
-    this.#markInjected(rows.map((r) => r.id), ctx);
-
-    console.log(
-      `[a1-recall] inject rows=${rows.length} chars=${recalled.chars} ` +
-      `tiers=${JSON.stringify(recalled.tiers)} plan=${recalled.plan?.tier ?? "none"}`,
-    );
-
-    // ⚠️ `source` 必须在**消息里**（不是 append 的 opts 里）——
-    // DSH 组装请求时读 `message.source.kind`，缺了就是
-    // "Cannot read properties of undefined (reading 'kind')"。
-    // `createUserMessage` 会生成 id 并把 source 放进消息，这是唯一正确的路子。
-    return createUserMessage({
-      content: [{ type: "text", text: `## 相关记忆\n${body}` }],
-      source: {
-        kind: A1_SOURCE_KIND,
-        form: "notice",
-        summary: `记忆召回注入（${rows.length} 条）`,
-      },
+    return composeInjection({
+      session,
+      cache: this.#cache,
+      recallFn: (q) => this.#recall(q, ctx),
+      onFreshRecall: (rows) => this.#markInjected(rows.map((r) => r.id), ctx),
     });
   }
 

@@ -26,19 +26,26 @@ import {
   A1_SOURCE_KIND,
   resolveConfig,
   currentUserText,
+  composeInjection,
 } from "../plugins/a1-recall.js";
 
 let passed = 0;
 let failed = 0;
+const pending = [];
 function test(name, fn) {
+  pending.push([name, fn]);
+}
+async function _runAll() {
+  for (const [name, fn] of pending) {
   try {
-    fn();
+    await fn();
     passed += 1;
     console.log(`PASS ${name}`);
   } catch (error) {
     failed += 1;
     console.log(`FAIL ${name}: ${error?.message ?? error}`);
     process.exitCode = 1;
+  }
   }
 }
 
@@ -176,5 +183,102 @@ test("learningRoot 可覆盖（Windows 上是 D:\\dsh\\dsh-learning）", () => {
   assert.equal(c.learningRoot, "D:\\dsh\\dsh-learning");
 });
 
-console.log(`\n${passed} passed, ${failed} failed`);
-if (failed) process.exitCode = 1;
+
+
+// ── 2026-12-09 审阅指出的致命 bug：记忆只活了一步 ─────────────────
+
+const cacheOf = () => {
+  const m = new WeakMap();
+  return { get: (k) => m.get(k), set: (k, v) => (m.set(k, v), v) };
+};
+
+const fakeRecall = (rows) => {
+  const calls = [];
+  const fn = async (q) => {
+    calls.push(q);
+    return { picked: rows, chars: 100, tiers: { warm: rows.length }, plan: { tier: "warm" } };
+  };
+  fn.calls = calls;
+  return fn;
+};
+
+const ROWS = [
+  { id: "cog_a", kind: "env_fact", content: "路径是 D:\\dsh" },
+  { id: "cog_b", kind: "procedure", content: "重启要用计划任务" },
+];
+
+test("每步都必须重新注入记忆（第一版只注入一步，等于失忆）", async () => {
+  const s = makeSession("step1", { userMessages: ["重启飞书桥"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+
+  const step1 = await composeInjection({ session: s, cache, recallFn });
+  const step2 = await composeInjection({ session: s, cache, recallFn });
+  const step3 = await composeInjection({ session: s, cache, recallFn });
+
+  // 三步都拿到了记忆 —— 这是关键。第一版 step2 会返回 null。
+  assert.ok(step1, "step1 必须有记忆");
+  assert.ok(step2, "step2 也必须有记忆（第一版在这里 return null 了）");
+  assert.ok(step3, "step3 同理");
+  assert.equal(recallFn.calls.length, 1, "任务没变，只该召回一次");
+});
+
+test("每步注入的消息都带合法的 source（缺了会整轮崩）", async () => {
+  const s = makeSession("step2", { userMessages: ["问题"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  for (let i = 0; i < 3; i += 1) {
+    const msg = await composeInjection({ session: s, cache, recallFn });
+    assert.equal(msg.source.kind, A1_SOURCE_KIND);
+    assert.ok(msg.source.summary);
+    assert.ok(msg.content[0].text.includes("相关记忆"));
+  }
+});
+
+test("任务变了就重新召回", async () => {
+  const s = makeSession("step3", { userMessages: ["第一个任务"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  await composeInjection({ session: s, cache, recallFn });
+  assert.equal(recallFn.calls.length, 1);
+
+  s.append("user/message", { role: "user", id: "u9", content: [{ type: "text", text: "第二个任务" }] }, { surfaceOp: "append" });
+  await composeInjection({ session: s, cache, recallFn });
+  assert.equal(recallFn.calls.length, 2, "换了任务必须重新召回");
+  assert.equal(recallFn.calls[1], "第二个任务");
+});
+
+test("缓存按会话隔离（另一个会话不会复用别人的记忆）", async () => {
+  const a = makeSession("iso-a", { userMessages: ["同一个问题"] });
+  const b = makeSession("iso-b", { userMessages: ["同一个问题"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  await composeInjection({ session: a, cache, recallFn });
+  await composeInjection({ session: b, cache, recallFn });
+  assert.equal(recallFn.calls.length, 2, "两个会话各召回一次");
+});
+
+test("召回为空时不注入（不要给个空的\"相关记忆\"头）", async () => {
+  const s = makeSession("empty", { userMessages: ["无关问题"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall([]);
+  const msg = await composeInjection({ session: s, cache, recallFn });
+  assert.equal(msg, null);
+});
+
+test("重新召回时才计注入（按步重复计会把数字刷成假的）", async () => {
+  const s = makeSession("count", { userMessages: ["任务"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  let counted = 0;
+  const onFreshRecall = (rows) => { counted += rows.length; };
+  for (let i = 0; i < 4; i += 1) {
+    await composeInjection({ session: s, cache, recallFn, onFreshRecall });
+  }
+  assert.equal(counted, 2, "4 步只该计一次 2 条，而不是 8 条");
+});
+
+_runAll().then(() => {
+  console.log(`\n${passed} passed, ${failed} failed`);
+  if (failed) process.exitCode = 1;
+});
