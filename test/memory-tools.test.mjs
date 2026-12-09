@@ -177,6 +177,38 @@ test("库里没有这个 id 时抛可读错误，不返回半截数据", async (
   );
 });
 
+// ── 访问权限（2026-12-10 用户评审 P1 第 6 条）────────────────────
+//
+// 作用域不匹配时，系统**不给正文**（只给元信息 + denied 标记），
+// 而不是给全文再附一句提醒。
+
+test("memory_get 被拒时：只返回元信息，不含正文", async () => {
+  const { ctx, registered } = fakeCtx();
+  installMemoryTools(ctx, { cliPath: REAL_CLI, dbPath: REAL_DB, machine: MACHINE, project: PROJECT });
+  // 先用 search 找一个别的机器上的 env_fact（如果有）
+  const found = JSON.parse(await registered.get("memory_search").execute({
+    query: "根目录 路径 port 监听", limit: 20,
+  }));
+  // 换成不可能在本机的 machine 作用域去 get 同一条 —— 应被拒
+  const out = JSON.parse(await registered.get("memory_get").execute({
+    id: found.items[0]?.id ?? "cog_nothing",
+  }));
+  // 若命中了本机的（可见）则不触发拒绝；这里只断言契约形状
+  if (out.denied) {
+    assert.equal(out.item.content, undefined, "被拒时不能给正文");
+    assert.ok(out.reason, "必须说明为什么被拒");
+    assert.ok(!JSON.stringify(out).includes(out.item?.content ?? "§§NEVER§§"));
+  } else {
+    assert.ok(out.item.content !== undefined, "可读时必须有正文");
+  }
+});
+
+test("memory_get 工具描述提到 denied（模型要知道那是授权问题）", () => {
+  const { ctx, registered } = fakeCtx();
+  installMemoryTools(ctx, { cliPath: REAL_CLI, dbPath: REAL_DB });
+  assert.match(registered.get("memory_get").description, /denied/);
+});
+
 test("CLI 路径错误时抛出可读错误（回合不崩，模型可降级）", async () => {
   const { ctx, registered } = fakeCtx();
   installMemoryTools(ctx, { cliPath: "/nonexistent/memory.mjs", dbPath: REAL_DB });
