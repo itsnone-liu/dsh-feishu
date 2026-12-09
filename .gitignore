@@ -6,3 +6,9 @@ node_modules/
 research/out/*
 !research/out/.gitkeep
 *.bak-*
+
+# ── 记忆试点（pilot/）──────────────────────────────────────────
+# 试点的三臂 home 里有 47MB × 3 的 node_modules 副本 + 会话 + 记忆库，
+# 全是**运行时产物**，不该进版本库。只保留脚本与生成的 profile patch。
+pilot/homes/
+pilot/logs/
