@@ -65,6 +65,7 @@ const makeLife = (opts = {}) => {
     onProgress: (p) => progress.push(p),
     onError: opts.onError,
     reviewTimeoutMs: opts.reviewTimeoutMs,
+    approvalPolicy: opts.approvalPolicy ?? 'MANUAL',
   });
   life.reviewer = opts.reviewer ?? null;
   controller.lifecycle = life;
@@ -130,6 +131,35 @@ await ok('t2 F2: NEED_USER 裁决 → VERDICT_NEED_USER 通知含指引', async 
   assert.equal(p.question, '是否包含第三方依赖？');
   assert.match(p.nextStep, /\/audit resume/);
   assert.match(p.nextStep, /\/audit stop/);
+});
+
+// 回归（2026-12-09）：指引文案必须跟着**实际策略**走。
+// MANUAL 下 run 真的停在 PAUSED_NEEDS_USER 等人回答 ⇒ 必须给 resume/stop 指引。
+// AUTO 下 NEED_USER 在 applyVerdict **之前**就被转成 REVISE 自动续跑 ⇒
+//   needUser 分支根本走不到 ⇒ 不该发 VERDICT_NEED_USER 通知，更不该说
+//   "无需人工点击"（那是指给 MANUAL 用户看的假指引）。
+// 原实现对两种策略发同一句 AUTO 文案 ⇒ MANUAL 用户照着做发现什么都没发生。
+await ok('t2c F2: AUTO 策略下 NEED_USER 自动转 REVISE，不发人工指引通知', async () => {
+  const m = makeLife({
+    approvalPolicy: 'AUTO',
+    reviewer: {
+      review: async (packet) => ({
+        state: 'NEED_USER', runId: packet.runId, hostId: packet.hostId,
+        stage: packet.stage, iteration: packet.iteration,
+        summary: ['需要人工确认依赖范围'], question: ['是否包含第三方依赖？'],
+      }),
+    },
+  });
+  const started = await startRun(m, { stopAfter: 'T2' });
+  const run = started.run;
+  const head = 'c1'.repeat(20);
+  await event(m, 'turn/start', { turn: 1 });
+  await assistantText(m, buildExecutorMarkerText({ runId: run.runId, hostId: 'h1', stage: 'T1', iteration: 1, head }));
+  await event(m, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+  const p = m.progress.find((x) => x.event === 'VERDICT_NEED_USER');
+  assert.equal(p, undefined, 'AUTO 下 NEED_USER 已转 REVISE，不该发人工指引通知');
+  assert.notEqual(run.s.state, 'PAUSED_NEEDS_USER', 'AUTO 下不该停在等人回答');
 });
 
 await ok('t2b F2: TARGET_REACHED / 阶段推进 / REVISE 轮次耗尽也各发通知', async () => {

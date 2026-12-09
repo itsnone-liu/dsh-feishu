@@ -445,7 +445,14 @@ export class AuditLifecycle {
         this.#notify(run, 'VERDICT_NEED_USER', {
           ...detail,
           question: join(v.question),
-          nextStep: '系统已将审核澄清自动转为 REVISE，执行器会继续核验；无需人工授权或点击。',
+          // 2026-12-09 修：指引文案必须**跟着实际行为走**。
+          // AUTO 策略下 NEED_USER 会被转成 REVISE 自动续跑（见 #reviewLocked），
+          // 所以"无需人工授权或点击"是对的；但 MANUAL 策略下 run 是真的
+          // 停在 PAUSED_NEEDS_USER 等人回答——那时再发"无需人工点击"就是
+          // **假指引**：用户照着做发现什么都没发生。原实现对两种策略发同一句。
+          nextStep: this.approvalPolicy === 'AUTO'
+            ? '系统已将审核澄清自动转为 REVISE，执行器会继续核验；无需人工授权或点击。'
+            : '请直接回复本会话回答上述问题（同轮审核已保留）；处理后 `/audit resume` 继续，或 `/audit stop` 退出。',
         });
       } else if (result.exhausted) {
         this.#notify(run, 'VERDICT_REVISE_LOOP_EXHAUSTED', {
