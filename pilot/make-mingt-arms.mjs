@@ -53,6 +53,8 @@ function addA1(text) {
     "        cliPath: D:\\dsh\\dsh-learning\\cli\\recall.mjs",
     "        dbPath: D:\\dsh\\learning\\learning.db",
     "        learningRoot: D:\\dsh\\dsh-learning",
+    "        memoryCliPath: D:\\dsh\\dsh-learning\\cli\\memory.mjs",
+    "        memoryTools: true",
     "        maxChars: 1200",
     "        usePlan: true",
     "",

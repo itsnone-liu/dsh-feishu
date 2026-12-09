@@ -39,6 +39,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
+import { installMemoryTools } from "./memory-tools.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -64,6 +65,17 @@ const DEFAULTS = Object.freeze({
   /** 机器/项目作用域（空 = 不限）。 */
   machine: "",
   project: "",
+  /**
+   * 是否注册 `memory_search` / `memory_get` 两个主动查询工具。
+   *
+   * 自动注入只能覆盖"开局给一次"；任务推进中认知需要会变（修渲染故障 →
+   * 发现是字体 → 发现是布局体系），那句用户消息却没变。所以必须给 Agent
+   * 自己查的入口。
+   */
+  memoryTools: true,
+  /** 查询入口 CLI 与单次字符上限。 */
+  memoryCliPath: "/root/dsh-ws/dsh-learning/cli/memory.mjs",
+  memoryMaxChars: 800,
 });
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -249,6 +261,33 @@ export class A1Recall extends Service {
     console.log("[a1-recall] plugin loaded");
     if (!this.config.enabled) return;
 
+    // 主动查询工具（薄适配，实现在 memory-tools.js）。
+    //
+    // ⚠️ **必须用 ctx.inject**，不能在构造函数里直接取 `tools`：
+    // 插件构造发生在服务就绪之前，cordis 的 Context 是代理，
+    // 访问未 inject 的服务会抛 "cannot get property ... without inject"，
+    // 而 catch 里再碰 ctx.logger 会二次抛，把整段静默吞掉。
+    // 实测症状：日志里只有 "plugin loaded"，工具一条都没注册上。
+    // 官方插件的写法就是 `ctx.inject(["tools"], (c) => c.tools.register(...))`。
+    if (this.config.memoryTools) {
+      const toolCfg = {
+        cliPath: this.config.memoryCliPath,
+        dbPath: this.config.dbPath,
+        // 作用域只从配置来，工具参数不能扩大范围。
+        // 留空 ⇒ memory-tools 不传 --machine，由 CLI 用本机 machineId() 兜底。
+        machine: this.config.machine,
+        project: this.config.project,
+        maxChars: this.config.memoryMaxChars,
+      };
+      ctx.inject(["tools"], (toolsCtx) => {
+        try {
+          installMemoryTools(toolsCtx, toolCfg);
+        } catch (error) {
+          console.log(`[a1-recall] memory tools failed: ${error?.message ?? error}`);
+        }
+      });
+    }
+
     ctx.on("agent/pre-step", async (payload, next) => {
       const decision = await next();
       if (decision?.kind !== "enter") return decision;
@@ -345,6 +384,9 @@ export const Config = z.object({
   usePlan: z.boolean().default(DEFAULTS.usePlan),
   machine: z.string().default(DEFAULTS.machine),
   project: z.string().default(DEFAULTS.project),
+  memoryTools: z.boolean().default(DEFAULTS.memoryTools),
+  memoryCliPath: z.string().default(DEFAULTS.memoryCliPath),
+  memoryMaxChars: z.number().step(1).min(100).default(DEFAULTS.memoryMaxChars),
 });
 
 export default A1Recall;
