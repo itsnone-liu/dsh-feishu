@@ -41,6 +41,7 @@ import { pathToFileURL } from "node:url";
 import { installMemoryTools } from "./memory-tools.js";
 import { installNoteTools } from "./cognition-note.js";
 import { exitStaleWorkset, encodeIds } from "./a1-workset.js";
+import { installOpportunityTools } from "./reflection-opportunity.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -133,6 +134,24 @@ const DEFAULTS = Object.freeze({
   worksetExit: true,
   /** 一次最多替换多少条旧注入。 */
   worksetMaxReplacements: 20,
+  /**
+   * 是否注册反思机会工具（方案 §6.2 / §6.3）。
+   *
+   * Agent 在**正常工作过程中**自主报告"项目完成了/遇到瓶颈了/想到了新方向"，
+   * 系统在下次低频反思时回顾这件事。
+   *
+   * 为什么需要它：事件能存能消费，但**生产侧**原本没有入口 ——
+   * "项目完成"这种时刻只有当时才知道，事后补录会丢材料。
+   *
+   * 程序**不做任何判定**（方案 §6.2）：类型、摘要、证据都由 Agent 给，
+   * 程序只校验合法性、存下来、合并重复。
+   *
+   * 默认开——不报告就永远没有"项目刚完成"这种最鲜鲜的反思时机。
+   */
+  opportunityTools: true,
+  /** 反思 CLI 与 Agent 作用域（多个 Agent 共库时区分事件）。 */
+  opportunityCliPath: "/root/dsh-ws/dsh-learning/cli/reflect.mjs",
+  opportunityAgentScope: "",
 });
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -399,6 +418,29 @@ export class A1Recall extends Service {
       });
     }
 
+    // 反思机会工具（方案 §6.2 / §6.3）：Agent 自主报告"项目完成/瓶颈"。
+    //
+    // 与 memory / note 工具**分开注册** —— 它们的权限面不同：
+    //   memory_*  读认知
+    //   cognition_note  写研究材料
+    //   reflection_opportunity  写**反思机会**（影响下次全局回顾的焦点）
+    if (this.config.opportunityTools) {
+      const oppCfg = {
+        cliPath: this.config.opportunityCliPath,
+        dbPath: this.config.dbPath,
+        machine: this.config.machine,
+        project: this.config.project,
+        agentScope: this.config.opportunityAgentScope,
+      };
+      ctx.inject(["tools"], (toolsCtx) => {
+        try {
+          installOpportunityTools(toolsCtx, oppCfg);
+        } catch (error) {
+          console.log(`[a1-recall] opportunity tools failed: ${error?.message ?? error}`);
+        }
+      });
+    }
+
     ctx.on("agent/pre-step", async (payload, next) => {
       const decision = await next();
       if (decision?.kind !== "enter") return decision;
@@ -512,6 +554,9 @@ export const Config = z.object({
   noteMaxChars: z.number().step(1).min(100).default(DEFAULTS.noteMaxChars),
   worksetExit: z.boolean().default(DEFAULTS.worksetExit),
   worksetMaxReplacements: z.number().step(1).min(0).default(DEFAULTS.worksetMaxReplacements),
+  opportunityTools: z.boolean().default(DEFAULTS.opportunityTools),
+  opportunityCliPath: z.string().default(DEFAULTS.opportunityCliPath),
+  opportunityAgentScope: z.string().default(DEFAULTS.opportunityAgentScope),
 });
 
 export default A1Recall;
