@@ -20,17 +20,24 @@ import { readFileSync } from "node:fs";
 const MINGT_PROFILE = "/tmp/mingt-base-patch.yml";
 const base = readFileSync(MINGT_PROFILE, "utf8");
 
-/** 关掉 evolve（把 bundle 插入的 evolve 行标记为 disabled）。 */
+/**
+ * 关掉 evolve。
+ *
+ * ⚠️ 第一版写错过：把 `disabled: true` 插在 `name:` 后面，但缩进给了 4 空格
+ * （应该是 2，和 `name:` 同级）⇒ YAML 直接报
+ * "bad indentation of a mapping entry"。
+ *
+ * 现在用**已验证过的做法**（与服务器侧 pilot 同构）：
+ * 把 evolve 那一整段**删掉**，再在末尾追加一个独立的
+ * `- id: evolve` + `disabled: true` 行。
+ * 这样不依赖原段的内部结构（config 里可能有任意嵌套）。
+ */
 function disableEvolve(text) {
-  // 生产/服务器上的形态是：
-  //   - id: evolve
-  //     name: 'dsh-evolve'
-  //     config: ...
-  // 改成在 name 后加 disabled: true。
-  return text.replace(
-    /(- id: evolve\n\s+name: 'dsh-evolve'\n)/g,
-    "$1    disabled: true\n",
+  const stripped = text.replace(
+    /^# [^\n]*\n(?:#[^\n]*\n)*- id: evolve\n(?:[ \t]+[^\n]*\n)*/m,
+    "",
   );
+  return `${stripped}\n# 臂：显式关闭 evolve（bundle 挂载的必须显式 disable）。\n- id: evolve\n  name: 'dsh-evolve'\n  disabled: true\n`;
 }
 
 /** 挂上 a1-recall 插件（在 feishu-bridge 那一段后面）。 */
