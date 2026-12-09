@@ -15,7 +15,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('none', 'evolve', 'a1')]
-    [string]$Arm
+    [string]$Arm,
+    [int]$MaxRestarts = 50
 )
 
 $ErrorActionPreference = 'Continue'
@@ -44,6 +45,22 @@ $log = "$root\logs\pilot-$Arm.log"
 "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] pilot start arm=$Arm profile=$profile" |
     Add-Content "$root\logs\pilot-launcher.log"
 
-# 不再循环自拉起：试点要能停下来换臂。
-& "$root\dsh-app\node_modules\.bin\dsh.CMD" --profile $profile --verbose *>> $log
-Write-Output "arm $Arm exited rc=$LASTEXITCODE"
+# ⚠️ **必须带自拉起循环**。
+#
+# 第一版故意去掉了循环（想能自由换臂），结果桥静默死掉、用户发消息无回复。
+# MINGT 原来的 start-bridge.ps1 就写着为什么要循环：
+#   "node stdout inherits the launcher's stdout; when launched over SSH that was a
+#    pipe; the pipe dies with the session and node's console.info throws EPIPE"
+# 循环要留，但**记录每次退出的 rc**——这样死因可见，而不是静默消失。
+$launcherLog = "$root\logs\pilot-launcher.log"
+$n = 0
+while ($n -lt $MaxRestarts) {
+    $n += 1
+    & "$root\dsh-app\node_modules\.bin\dsh.CMD" --profile $profile --verbose *>> $log
+    $rc = $LASTEXITCODE
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] dsh exited rc=$rc (run #$n) retry_in_5s" |
+        Add-Content $launcherLog
+    Start-Sleep 5
+}
+"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] max restarts ($MaxRestarts) reached" |
+    Add-Content $launcherLog

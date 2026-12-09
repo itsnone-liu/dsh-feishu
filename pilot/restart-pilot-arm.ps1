@@ -46,13 +46,25 @@ foreach ($p in $launchers) {
 
 Start-Sleep -Seconds 4
 
-# 2) 起新臂（隐藏窗口，独立进程，SSH 断开也不影响）
-W "start arm=$Arm"
-Start-Process -FilePath 'powershell' `
-    -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$root\start-pilot-arm.ps1", $Arm `
-    -WindowStyle Hidden
+# 2) 起新臂 —— **必须走计划任务**，不能用 Start-Process。
+#
+# 实测（2026-12-09）：`Start-Process` 起的桥会随发起它的 SSH 会话结束被
+# **瞬间回收**（sshd 的 job object）——日志停在 "bridge up" 就没了，没有任何
+# 错误，表现是"用户发消息无回复"。同一个坑 2026-11-14 在另一台 Windows 上
+# 也踩过（"SSH 拉起的桥会随连接断开被连坐杀死"）。
+#
+# 计划任务由 Task Scheduler 托管，**不在 SSH 的 job 里** ⇒ 能常驻。
+$taskName = "DSH-PILOT-$($Arm.ToUpper())"
+W "start arm=$Arm via scheduled task $taskName"
 
-Start-Sleep -Seconds 25
+$tr = "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $root\start-pilot-arm.ps1 $Arm"
+& schtasks /create /tn $taskName /tr $tr /sc once /st 23:59 /f | Out-Null
+# 先删掉上一次的运行实例，否则 /run 会说"已在运行"
+& schtasks /end /tn $taskName 2>&1 | Out-Null
+Start-Sleep -Seconds 2
+& schtasks /run /tn $taskName | Out-Null
+
+Start-Sleep -Seconds 30
 
 # 3) 报告
 $now = Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
