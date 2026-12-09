@@ -52,6 +52,7 @@ function addA1(text) {
     "        enabled: true",
     "        cliPath: D:\\dsh\\dsh-learning\\cli\\recall.mjs",
     "        dbPath: D:\\dsh\\learning\\learning.db",
+    "        learningRoot: D:\\dsh\\dsh-learning",
     "        maxChars: 1200",
     "        usePlan: true",
     "",
