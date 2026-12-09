@@ -27,6 +27,7 @@ import {
   resolveConfig,
   currentUserText,
   composeInjection,
+  normalizeQuery,
 } from "../plugins/a1-recall.js";
 
 let passed = 0;
@@ -283,6 +284,22 @@ test("重新召回时才计注入（按步重复计会把数字刷成假的）",
     await composeInjection({ session: s, cache, recallFn, onFreshRecall });
   }
   assert.equal(counted, 2, "4 步只该计一次 2 条，而不是 8 条");
+});
+
+test("query 归一化：第 1 步（claimed）和第 2 步（surface）必须命中同一缓存", async () => {
+  // 实测：飞书消息在 surface 里可能带反引号包装，导致两次 query 字符串不同
+  // ⇒ 缓存永不命中 ⇒ 每步都重新召回（审阅 P0 的成本问题）。
+  assert.equal(normalizeQuery(" 重启飞书桥 "), "重启飞书桥");
+  assert.equal(normalizeQuery("`重启飞书桥`"), "重启飞书桥");
+  assert.equal(normalizeQuery("重启飞书桥\u3000"), "重启飞书桥");
+
+  const s = makeSession("norm", { userMessages: ["`重启飞书桥`"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  const claimed = [{ role: "user", id: "u1", content: [{ type: "text", text: "重启飞书桥" }] }];
+  await composeInjection({ session: s, cache, recallFn, claimedMessages: claimed });
+  await composeInjection({ session: s, cache, recallFn });
+  assert.equal(recallFn.calls.length, 1, "两次查询归一化后相同，只该召回一次");
 });
 
 _runAll().then(() => {

@@ -160,9 +160,26 @@ function currentUserText(session) {
  *
  * @returns {Promise<object|null>} createUserMessage 的结果，或 null（没有记忆）
  */
+/**
+ * 归一化 query，作为缓存键。
+ *
+ * ⚠️ 实测（2026-12-09）：第 1 步的 query 来自 pre-step 的 claimed messages，
+ * 第 2 步来自 session surface —— **同一个问题，但字符串不一定完全相同**
+ * （surface 里的用户消息可能带引号/反引号包装）。
+ * 不归一化的话缓存永远不命中 ⇒ 每一 step 都重新召回 + 重跑模型规划，
+ * 25 步的回合就烧 25 次。这正是审阅 P0 指出的成本。
+ */
+export function normalizeQuery(raw) {
+  return String(raw || "")
+    .replace(/[\s\u3000]+/g, " ")     // 折叠空白（含全角空格）
+    .replace(/^[`'"「『]+/, "")        // 去掉首部包装
+    .replace(/[`'"」』]+$/, "")        // 去掉尾部包装
+    .trim();
+}
+
 export async function composeInjection({ session, cache, recallFn, onFreshRecall, claimedMessages }) {
   // 先用 pre-step 认领的消息（第 1 步只有它有用户输入），再退回会话 surface。
-  const query = textFromClaimed(claimedMessages) || currentUserText(session);
+  const query = normalizeQuery(textFromClaimed(claimedMessages) || currentUserText(session));
   if (!query) return null;
 
   let hit = cache.get(session);
