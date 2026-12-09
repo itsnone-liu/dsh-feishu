@@ -263,6 +263,42 @@ test("任务变了就重新召回", async () => {
   assert.ok(again, "换了任务必须重新注入");
 });
 
+test("新召回为空时**绝不退出旧工作集**（否则两头落空）", async () => {
+  // 退出发生在"退旧 → 注入新"之间。如果新召回是空的，退旧之后没有新记忆顶上
+  // ⇒ 模型这一轮既没有旧的、也没有新的。
+  const s = makeSession("empty-new", { userMessages: ["第一个任务"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  await composeInjection({ session: s, cache, recallFn });
+
+  let boundaryCalled = false;
+  const claimed = [{ role: "user", id: "u9", content: [{ type: "text", text: "第二个任务" }] }];
+  // 第二次召回返回空
+  const emptyRecall = async () => ({ picked: [], chars: 0, tiers: {} });
+  await composeInjection({
+    session: s, cache, recallFn: emptyRecall, claimedMessages: claimed,
+    onTaskBoundary: () => { boundaryCalled = true; return { boundary: true, retired: 99 }; },
+  });
+  assert.equal(boundaryCalled, false, "新召回为空时不该触发退出");
+});
+
+test("新召回非空时才触发工作集退出", async () => {
+  const s = makeSession("nonempty-new", { userMessages: ["第一个任务"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  await composeInjection({ session: s, cache, recallFn });
+
+  let boundaryArgs = null;
+  const claimed = [{ role: "user", id: "u9", content: [{ type: "text", text: "第二个任务" }] }];
+  await composeInjection({
+    session: s, cache, recallFn, claimedMessages: claimed,
+    onTaskBoundary: (args) => { boundaryArgs = args; return { boundary: false, retired: 0 }; },
+  });
+  assert.ok(boundaryArgs, "应该调用退出判据");
+  assert.ok(Array.isArray(boundaryArgs.currentIds), "要带上新召回的 id");
+  assert.ok(boundaryArgs.currentIds.length > 0, "新召回非空 ⇒ 有 id");
+});
+
 test("缓存按会话隔离（另一个会话不会复用别人的记忆）", async () => {
   const a = makeSession("iso-a", { userMessages: ["同一个问题"] });
   const b = makeSession("iso-b", { userMessages: ["同一个问题"] });

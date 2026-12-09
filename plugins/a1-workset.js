@@ -39,9 +39,11 @@
  * - 只处理**本插件自己**的注入（`source.kind === A1_SOURCE_KIND`），
  *   绝不碰别的插件的消息。
  * - 替换失败（session 不支持 replace / 守卫不满足）只跳过，不影响回合。
- * - 判定"新任务"用**词面重叠为零**（见下），这是保守判据。
+ * - **新召回为空时绝不退**（调用方保证）：退旧与注入新之间必须有新东西顶上，
+ *   否则两头落空。
+ * - 没有认知 id 的注入（旧版本注入）**不参与退出** —— 宁可漏退，不可误退。
  *
- * ## "新任务"的判据（这里换过一次实现）
+ * ## "新任务"的判据（换过两次实现）
  *
  * ### 第一版：词面重叠 —— **实测不成立，已换掉**
  *
@@ -54,7 +56,7 @@
  * 中文里"怎么/如何/为什么"这类高频词几乎出现在每个问题里，
  * 零交集几乎不可能。**判据失效。**
  *
- * ### 第二版（现行）：召回结果本身说了什么
+ * ### 第二版：召回结果本身说了什么（现行）
  *
  * 换一个更可靠的角度：**不需要猜"是不是新任务"，直接问"旧记忆还对
  * 当前查询有用吗"** —— 而这个答案检索器已经算出来了。
@@ -75,6 +77,29 @@
  * `dsh-llm/lib/index.js` 的 `messages.map`），所以：
  *   - 不污染模型的上下文；
  *   - 但离线学习、审计、回放都能看到"这次注入带的是哪些认知"。
+ *
+ * ### ⚠️ 按批判断，不是整体判断
+ *
+ * surface 上可能同时存在**几批不同任务期**的注入。按批独立判断：
+ * 有交集的留、无交集的退。整体判断会把仍然相关的那批也误退。
+ *
+ * ### ⚠️ 不能靠位置判断"哪一批是当前的"
+ *
+ * 退出发生在**新注入落盘之前** ⇒ 那一刻 surface 上只有旧组。
+ * "最后一组是当前组"这个假设根本不成立（第一版就是这么错的）。
+ *
+ * ## 分组依据：认知 id 集合（不是"连续"）
+ *
+ * ⚠️ 第一版按"surface 上**连续**的 A1 节点算一组"，**在真实会话里是错的**。
+ *
+ * 实测：真实会话里两次注入之间**必然**夹着助手回复、工具结果等别的消息。
+ * 所以按"连续"分组 ⇒ **永远只有一组** ⇒ 永远没有"旧组"可退 ⇒
+ * 机制在真实会话里完全不工作。
+ *
+ * 而单测没发现，因为单测用**同样的错误形状**构造会话 ——
+ * **错误一致就互相抵消了**。这是"用 mock 验证自己"的典型陷阱。
+ *
+ * 现在按 `source.summary` 里携带的认知 id 集合分桶（顺序无关）。
  *
  * @module dsh-feishu/plugins/a1-workset
  */
@@ -219,42 +244,52 @@ export function textOf(message) {
 }
 
 /**
- * 找出 surface 上属于本插件的注入节点，按注入顺序分组。
+ * 找出 surface 上属于本插件的注入节点，按**注入批次**分组。
  *
- * 分组依据：**连续的 A1 注入节点算一组**。每组对应一次"召回"，
- * 组与组之间就是任务边界。
+ * ## 分组依据：注入携带的认知 id 集合（不是"连续"）
  *
- * 每组还带上它携带的认知 id（从 `source.summary` 解出）——
- * 这是"旧工作集是否仍然相关"的判据来源。
+ * ⚠️ 第一版按"surface 上**连续**的 A1 节点算一组"，**在真实会话里是错的**。
+ *
+ * 实测（2026-12-10 真实 session 验证）：真实会话里两次注入之间**必然**夹着
+ * 助手回复、工具结果等别的消息。所以按"连续"分组 ⇒ **永远只有一组** ⇒
+ * 永远没有"旧组"可退 ⇒ 机制在真实会话里完全不工作。
+ *
+ * 而单测没发现，因为单测用同样的错误形状构造会话 —— **错误一致就互相抵消了**。
+ * 这是"用 mock 验证自己"的典型陷阱。
+ *
+ * 现在按 **`source.summary` 里携带的认知 id 集合**分组：
+ * 同一次召回注入的节点带**同一组 id** ⇒ 归为一批。
+ * 批次之间自然就是任务边界。
+ *
+ * ⚠️ 没有 id 的注入（老版本注入，或 summary 格式不对）**单独成组**，
+ * 且视为"当前组"（不参与退出）—— 宁可漏退，不可误退。
  *
  * @returns {Array<{items:Array, ids:Set<string>}>}
  */
 export function collectInjectionGroups(session, { sourceKind = A1_SOURCE_KIND } = {}) {
-  const groups = [];
-  let current = [];
-  let currentIds = new Set();
-  const flush = () => {
-    if (current.length) groups.push({ items: current, ids: currentIds });
-    current = [];
-    currentIds = new Set();
-  };
+  // 按 id 集合的**指纹**分桶（顺序无关）。
+  const buckets = new Map();
+  const order = [];
   for (const seq of [...session.surface.nodes]) {
     const event = eventOf(session, seq);
     const message = messageOf(session, event);
     if (!message) continue;
     const source = message.source ?? {};
-    if (source.kind !== sourceKind) {
-      // 不是我们的注入 ⇒ 结束当前分组（不同任务之间会夹着别的消息）
-      flush();
-      continue;
-    }
+    if (source.kind !== sourceKind) continue;
     const text = textOf(message);
     if (!text || text === RETIRED_TEXT) continue;
-    current.push({ seq, message, chars: text.length });
-    for (const id of decodeIds(source.summary)) currentIds.add(id);
+    const ids = decodeIds(source.summary);
+    const key = ids.size ? [...ids].sort().join(',') : `__no_ids__${seq}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, { items: [], ids: new Set(ids) });
+      order.push(key);
+    }
+    const bucket = buckets.get(key);
+    bucket.items.push({ seq, message, chars: text.length });
+    for (const id of ids) bucket.ids.add(id);
   }
-  flush();
-  return groups;
+  // 按**首次出现顺序**返回（而不是 id 排序）—— 顺序决定"哪一组是当前的"。
+  return order.map((k) => buckets.get(k));
 }
 
 /**
@@ -366,18 +401,49 @@ export function assessWorkset(session, { currentIds = [] } = {}) {
   if (!groups.length) {
     return { stale: false, previousIds: new Set(), reason: 'no_injections' };
   }
-  // 旧工作集 = 除了最后一组之外的所有组（最后一组是当前正在用的）
-  const staleGroups = groups.slice(0, -1);
+  const cur = new Set(currentIds);
+
+  // ⚠️ **不能靠位置判断"哪一组是当前的"**（第一版的错）。
+  //
+  // 退出发生在**新注入落盘之前** ⇒ 那一刻 surface 上只有旧组，
+  // "最后一组是当前组"这个假设根本不成立。
+  //
+  // 正确判据：**按批判断** —— 每一批独立看它与新召回有没有 id 重叠：
+  //   - 有重叠 ⇒ 这批仍然有用 ⇒ 留
+  //   - 无重叠 ⇒ 这批已经失去相关性 ⇒ 退
+  //
+  // 按批（而不是整体）是关键：surface 上可能同时存在几批不同任务期的注入，
+  // 其中一批仍然相关、另一批不相关 —— 整体判断会把仍然相关的那批也误退。
+  //
+  // 没有 id 的组（老版本注入）：**不参与退出**（宁可漏退，不可误退）。
+  const overlapping = groups.filter((g) => stillRelevant(g.ids, cur));
+  const staleGroups = groups.filter((g) => g.ids.size && !stillRelevant(g.ids, cur));
+
   if (!staleGroups.length) {
-    return { stale: false, previousIds: new Set(), reason: 'only_one_group' };
+    // reason 要**准确反映情况** —— 排查时靠它判断"为什么没退"。
+    //   无注入            → 没有可退的
+    //   有批次且全部重叠   → 都还相关，不该退
+    //   有批次但都没 id     → 老版本注入，判不了，不动
+    const noIdGroups = groups.filter((g) => !g.ids.size);
+    let reason = 'all_groups_still_relevant';
+    if (noIdGroups.length === groups.length) reason = 'no_ids_cannot_judge';
+    else if (noIdGroups.length > 0) reason = 'some_groups_have_no_ids';
+    return {
+      stale: false,
+      previousIds: new Set(),
+      reason,
+      kept: overlapping.length,
+    };
   }
   const previousIds = new Set();
   for (const g of staleGroups) for (const id of g.ids) previousIds.add(id);
-  const cur = new Set(currentIds);
-  if (stillRelevant(previousIds, cur)) {
-    return { stale: false, previousIds, reason: 'still_relevant' };
-  }
-  return { stale: true, previousIds, reason: 'no_overlap_with_new_recall', groups: staleGroups };
+  return {
+    stale: true,
+    previousIds,
+    reason: 'no_overlap_with_new_recall',
+    groups: staleGroups,
+    kept: overlapping.length,
+  };
 }
 
 /**

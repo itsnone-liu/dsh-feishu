@@ -58,15 +58,25 @@ async function runAll() {
 /**
  * 造一个会话。
  *
+ * ## 事件形状（**逐类实测确认**）
+ *
+ * `dsh-session` 的 `deriveEventMessage` 按类型读不同形状：
+ *   user/message        → `event.data` **就是** Message
+ *   system/assistant/tool → `event.data.message`
+ *
+ * ⚠️ 原���这个文件把 user/message 也写成 `{turn,step,message}` 包着 ——
+ * 于是这些消息**根本投影不出来**，而断言只看 surface、不看模型看到什么，
+ * 测试照样"绿"。真实形状的验证在 `a1-workset-real.test.mjs`。
+ *
  * @param groups - 每组是 { ids: string[], texts: string[] }，模拟一次召回
  * @param others - 夹在组之间的别的消息（模拟真实会话）
  */
 function makeSession(id, { groups = [], others = [] } = {}) {
   const s = Session.create(id);
+  let idCounter = 0;
   s.append(
     "system/message",
     {
-      turn: 1, step: 1,
       message: {
         role: "system", id: "sys0",
         content: [{ type: "text", text: "SYSTEM PROMPT" }],
@@ -75,34 +85,31 @@ function makeSession(id, { groups = [], others = [] } = {}) {
     },
     { surfaceOp: "append" },
   );
-  let step = 1;
   for (const g of groups) {
     for (const text of g.texts ?? []) {
       s.append(
         "user/message",
-        {
-          turn: 1, step: step++,
-          message: createUserMessage({
-            content: [{ type: "text", text }],
-            source: {
-              kind: A1_SOURCE_KIND,
-              form: "notice",
-              summary: encodeIds(g.ids ?? []),
-            },
-          }),
-        },
+        createUserMessage({
+          content: [{ type: "text", text }],
+          source: {
+            kind: A1_SOURCE_KIND,
+            form: "notice",
+            summary: encodeIds(g.ids ?? []),
+          },
+        }),
         { surfaceOp: "append" },
       );
     }
-    // 组之间夹一条别的消息（模拟真实会话里助手回复）
+    // 组之间夹一条别的消息（模拟真实会话里助手回复）。
+    // ⚠️ 这一条是**分组判据**的关键：真实会话里两次注入之间必然夹着它。
     s.append(
-      "user/message",
+      "assistant/message",
       {
-        turn: 1, step: step++,
-        message: createUserMessage({
+        message: {
+          role: "assistant", id: `a${idCounter++}`,
           content: [{ type: "text", text: "助手回复占位" }],
-          source: { kind: "assistant-ish", form: "notice" },
-        }),
+          source: { kind: "model", form: "generated" },
+        },
       },
       { surfaceOp: "append" },
     );
@@ -110,13 +117,10 @@ function makeSession(id, { groups = [], others = [] } = {}) {
   for (const text of others) {
     s.append(
       "user/message",
-      {
-        turn: 1, step: step++,
-        message: createUserMessage({
-          content: [{ type: "text", text }],
-          source: { kind: "user", form: "chat" },
-        }),
-      },
+      createUserMessage({
+        content: [{ type: "text", text }],
+        source: { kind: "user", form: "chat" },
+      }),
       { surfaceOp: "append" },
     );
   }
@@ -218,16 +222,59 @@ test("assessWorkset：新召回与旧组有交集 ⇒ 仍然相关（不退）",
       { ids: ["cog_new"], texts: ["新记忆"] },
     ],
   });
+  // 新召回里有 cog_shared ⇒ 旧组仍然相关 ⇒ 不退
   const assess = assessWorkset(s, { currentIds: ["cog_shared", "cog_new"] });
   assert.equal(assess.stale, false);
-  assert.equal(assess.reason, 'still_relevant');
+  assert.equal(assess.reason, 'all_groups_still_relevant');
 });
 
-test("assessWorkset：只有一组时没有旧组可退", () => {
+test("assessWorkset：只有一组且与新召回无交集 ⇒ 它就是该退的旧组", () => {
+  // ⚠️ 退出发生在**新注入落盘之前** ⇒ 那一刻 surface 上只有旧组。
+  // 所以"只有一组"完全正常，不是"没有旧组可退"。
+  //
+  // 真实流程：任务A的注入还在 surface，任务B来了（新召回 cog_B），
+  // cog_A 与 cog_B 无交集 ⇒ cog_A 就是失去相关性的旧工作集 ⇒ 该退。
   const s = makeSession("s6", { groups: [{ ids: ["cog_a"], texts: ["唯一一组"] }] });
   const assess = assessWorkset(s, { currentIds: ["cog_z"] });
+  assert.equal(assess.stale, true);
+  assert.equal(assess.reason, 'no_overlap_with_new_recall');
+});
+
+test("assessWorkset：只有一组且与新召回有交集 ⇒ 仍然相关，不退", () => {
+  const s = makeSession("s6b0", { groups: [{ ids: ["cog_a"], texts: ["唯一一组"] }] });
+  const assess = assessWorkset(s, { currentIds: ["cog_a", "cog_b"] });
   assert.equal(assess.stale, false);
-  assert.equal(assess.reason, 'only_one_group');
+  assert.equal(assess.reason, 'all_groups_still_relevant');
+});
+
+test("assessWorkset：判据是 id 重叠，不是位置", () => {
+  // 退出发生在**新注入落盘之前** ⇒ 那一刻 surface 上只有旧组。
+  // 所以"最后一组是当前组"这个位置假设根本不成立。
+  //
+  // 正确判据：哪一组与新召回有 id 重叠，哪组就仍然需要。
+  const s = makeSession("s6b", {
+    groups: [
+      { ids: ["cog_shared"], texts: ["旧记忆"] },
+      { ids: ["cog_other"], texts: ["另一组"] },
+    ],
+  });
+  // 新召回只与第一组重叠 ⇒ 第二组该退，第一组该留
+  const assess = assessWorkset(s, { currentIds: ["cog_shared"] });
+  assert.equal(assess.stale, true);
+  assert.equal(assess.reason, 'no_overlap_with_new_recall');
+  assert.equal(assess.groups.length, 1, "只有无交集的那组该退");
+  assert.deepEqual([...assess.groups[0].ids], ["cog_other"]);
+  assert.equal(assess.kept, 1, "有交集的那组被保留");
+});
+
+test("assessWorkset：没有 id 的组不参与退出（宁可漏退不可误退）", () => {
+  const s = makeSession("s6c", {
+    groups: [{ ids: [], texts: ["老版本注入（没有 id）"] }],
+  });
+  const assess = assessWorkset(s, { currentIds: ["cog_z"] });
+  assert.equal(assess.stale, false);
+  assert.equal(assess.reason, 'no_ids_cannot_judge',
+    'reason 要说明是「判不了」而不是「仍然相关」——排查时靠它区分');
 });
 
 test("exitStaleWorkset：无交集 ⇒ 旧注入退出 surface，但日志仍在", () => {
@@ -260,15 +307,31 @@ test("exitStaleWorkset：无交集 ⇒ 旧注入退出 surface，但日志仍在
   assert.ok(replaceEvent.sourceEventSeqs?.length >= 1, "replace 必须引用被影子化的节点");
 });
 
-test("exitStaleWorkset：有交集 ⇒ 一动不动", () => {
+test("exitStaleWorkset：按批判断 —— 重叠的留，无交集的退", () => {
   const s = makeSession("s8", {
     groups: [
-      { ids: ["cog_shared"], texts: ["旧记忆"] },
-      { ids: ["cog_new"], texts: ["新记忆"] },
+      { ids: ["cog_shared"], texts: ["仍然相关的记忆"] },
+      { ids: ["cog_gone"], texts: ["已经无关的记忆"] },
+    ],
+  });
+  const result = exitStaleWorkset(s, { currentIds: ["cog_shared"] });
+  assert.equal(result.boundary, true, "有一批失去相关性就该退");
+  assert.equal(result.retired, 1, "只退无交集的那一批");
+
+  const after = collectInjectionGroups(s);
+  assert.equal(after.length, 1, "只剩仍然相关的那批");
+  assert.deepEqual([...after[0].ids], ["cog_shared"]);
+});
+
+test("exitStaleWorkset：全部批次都重叠 ⇒ 一动不动", () => {
+  const s = makeSession("s8b", {
+    groups: [
+      { ids: ["cog_shared"], texts: ["记忆一"] },
+      { ids: ["cog_also"], texts: ["记忆二"] },
     ],
   });
   const before = s.surface.nodes.length;
-  const result = exitStaleWorkset(s, { currentIds: ["cog_shared"] });
+  const result = exitStaleWorkset(s, { currentIds: ["cog_shared", "cog_also"] });
   assert.equal(result.boundary, false);
   assert.equal(result.retired, 0);
   assert.equal(s.surface.nodes.length, before, "surface 不变");

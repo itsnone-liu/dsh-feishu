@@ -109,11 +109,28 @@ const DEFAULTS = Object.freeze({
    * 不会自己退出上下文。本开关用 DSH 已支持的 surface replace 机制
    * 把它们替换成占位消息：退出**工作上下文**，但**会话日志保持完整**。
    *
-   * 默认**关闭** —— 理由见 `a1-workset.js` 的模块注释：
-   * "新任务"的判据只有词面重叠这一个信号，误退的代价
-   * （模型看不见刚召回的记忆）比漏退大，所以要显式开。
+   * ## 默认**开启**（2026-12-10 改）
+   *
+   * 原来默认关闭，理由是"判据只有一个信号，误退代价大"。这个理由**不成立**，
+   * 因为现在的判据不是位置或词面，而是**认知 id 重叠**：
+   *
+   *   - 新召回的 id 与旧注入有交集 ⇒ 仍相关 ⇒ 不退（追问安全）
+   *   - 无交集 ⇒ 已失去相关性 ⇒ 退
+   *   - **新召回为空 ⇒ 绝不退**（否则"退旧"后没有新记忆顶上，两头落空）
+   *
+   * 而且它在**真实 session** 上验证过（`test/a1-workset-real.test.mjs`，
+   * 8 项：替换真的发生、正文确实省下、日志完整、幂等、
+   * 有 tool/result 在场不影响、替换后还能继续 append）。
+   *
+   * ⚠️ 之前默认关闭 ⇒ 它**永远不会被真实使用验证** —— 那是死代码。
+   * 默认开着，让下一个挂载它的 profile 直接获得正确行为，
+   * 并在日志里留下 `[a1-workset] retired=N` 供观测。
+   *
+   * ⚠️ **当前没有运行中的消费者**：a1-recall 只挂在隔离试点的 a1 臂，
+   * 而该臂已于 2026-12-09 停止。生产 Linux 桥挂的是 evolve。
+   * 所以"默认开"现在不会影响任何生产系统 —— 但它会在下一次挂载时生效。
    */
-  worksetExit: false,
+  worksetExit: true,
   /** 一次最多替换多少条旧注入。 */
   worksetMaxReplacements: 20,
 });
@@ -251,7 +268,14 @@ export async function composeInjection({
     const rows = recalled?.picked ?? [];
     const currentIds = rows.map((r) => r.id);
 
-    if (hit && typeof onTaskBoundary === "function") {
+    // ⚠️ **新召回为空时绝不退出**（2026-12-10 实测发现的坑）。
+    //
+    // 退出发生在"退旧 → 注入新"之间。如果新召回是空的（没召回到任何东西），
+    // 那么退旧之后**没有新记忆顶上** ⇒ 模型这一轮既没有旧的、也没有新的
+    // ⇒ 两头落空。
+    //
+    // 所以判据是：**只有真的召回到东西了，才谈得上"旧的被替代了"**。
+    if (hit && rows.length > 0 && typeof onTaskBoundary === "function") {
       try {
         const exit = onTaskBoundary({ session, currentIds });
         if (exit?.boundary) {
