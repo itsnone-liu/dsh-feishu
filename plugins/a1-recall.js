@@ -112,6 +112,29 @@ function textOf(message) {
  * 只看**最后一条** user 消息：整个历史会让 query 变成一大坨（BM25 失准），
  * 而且会把未来的内容泄漏进当前任务。
  */
+/**
+ * 从 pre-step payload 的 `messages`（本轮认领的消息）里取用户输入。
+ *
+ * ⚠️ 为什么需要它：`agent/pre-step` 在第 1 步触发时，**用户消息还没被
+ * append 进 session.surface** —— 它是 `step()` 里才落盘的。所以只读 surface
+ * 的话，第 1 步永远读到空字符串 ⇒ return null ⇒ **最该有记忆的那一步没有记忆**。
+ *
+ * 实测（2026-12-09）：事件序里第一次注入出现在 step=2，
+ * 而第一次 request/header 在它之前 —— 第 1 步的请求里根本没有记忆。
+ */
+function textFromClaimed(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m?.role !== "user") continue;
+    const kind = m?.source?.kind;
+    if (kind === A1_SOURCE_KIND) continue;   // 别把自己的注入当用户输入
+    const t = textOf(m);
+    if (t.trim()) return t;
+  }
+  return "";
+}
+
 function currentUserText(session) {
   const seqs = [...(session?.surface?.nodes ?? [])];
   for (let i = seqs.length - 1; i >= 0; i -= 1) {
@@ -137,8 +160,9 @@ function currentUserText(session) {
  *
  * @returns {Promise<object|null>} createUserMessage 的结果，或 null（没有记忆）
  */
-export async function composeInjection({ session, cache, recallFn, onFreshRecall }) {
-  const query = currentUserText(session);
+export async function composeInjection({ session, cache, recallFn, onFreshRecall, claimedMessages }) {
+  // 先用 pre-step 认领的消息（第 1 步只有它有用户输入），再退回会话 surface。
+  const query = textFromClaimed(claimedMessages) || currentUserText(session);
   if (!query) return null;
 
   let hit = cache.get(session);
@@ -167,22 +191,23 @@ export async function composeInjection({ session, cache, recallFn, onFreshRecall
   const body = hit.rows.map((r) => `- [${r.kind}] ${r.content}`).join("\n");
   if (!body) return null;
 
+  // ⚠️ 去重是**必要的**：`dsh-agent-loop` 会把 decision.messages append 成
+  // 持久的 user/message（lib/index.js:1067-1072）。所以注入一次就够了，
+  // 后续每一步都能从历史里看到。不去重的话，一个 25 步的回合会堆 25 条
+  // 一模一样的"相关记忆"（实测过：24 条）。
+  //
+  // 注意这跟"记忆只活一步"是两件事：
+  //   - 落盘后它一直在历史里 ⇒ 不去重会堆积
+  //   - 但**第 1 步读不到用户消息** ⇒ 那时候压根没注入（真正的问题在上面 query）
+  const fingerprint = hit.rows.map((r) => r.id).sort().join(",");
+  if (hit.injectedKey === fingerprint) return null;
+  hit.injectedKey = fingerprint;
+
   console.log(
     `[a1-recall] inject rows=${hit.rows.length} chars=${hit.chars} ` +
     `source=${fresh ? "recall" : "cache"}`,
   );
 
-  // ⚠️ **每一步都必须重新给出这条记忆**。
-  //
-  // 第一版在这里加过一句"内容没变就不再注入"（`if (lastKey === key) return null`），
-  // 那是 `session.append` 时代的思路——消息追加进会话后就一直在，不必重复。
-  // 但改成 `decision.messages` 之后，注入**只属于当次请求**：
-  //   step1 注入 → 模型看到 → step2 因为"key 没变"而 return null
-  //   ⇒ step2 的请求里**根本没有这条记忆**，模型彻底失忆。
-  //
-  // 实测代价：今天所有"2 步 / 3 步"的测量其实是"记忆只在第 1 步可用"。
-  //
-  // 正确做法：召回结果缓存（省 CLI + 模型规划的钱），但**注入本身每步都给**。
   return createUserMessage({
     content: [{ type: "text", text: `## 相关记忆\n${body}` }],
     source: {
@@ -213,7 +238,7 @@ export class A1Recall extends Service {
       const session = payload?.agent?.session;
       if (!session) return decision;
       try {
-        const extra = await this.#buildInjection(session, ctx);
+        const extra = await this.#buildInjection(session, ctx, payload);
         if (!extra) return decision;
         return { ...decision, messages: [...(decision.messages ?? []), extra] };
       } catch (error) {
@@ -235,12 +260,13 @@ export class A1Recall extends Service {
    */
   #cache;
 
-  async #buildInjection(session, ctx) {
+  async #buildInjection(session, ctx, payload) {
     return composeInjection({
       session,
       cache: this.#cache,
       recallFn: (q) => this.#recall(q, ctx),
       onFreshRecall: (rows) => this.#markInjected(rows.map((r) => r.id), ctx),
+      claimedMessages: payload?.messages,
     });
   }
 

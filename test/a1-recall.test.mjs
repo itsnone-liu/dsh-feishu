@@ -207,33 +207,39 @@ const ROWS = [
   { id: "cog_b", kind: "procedure", content: "重启要用计划任务" },
 ];
 
-test("每步都必须重新注入记忆（第一版只注入一步，等于失忆）", async () => {
-  const s = makeSession("step1", { userMessages: ["重启飞书桥"] });
+test("第 1 步必须能注入——用户消息还没进 surface，只能从 claimed 取", async () => {
+  // 实测教训（2026-12-09）：只读 session.surface 时第 1 步读到空字符串
+  // ⇒ return null ⇒ **最该有记忆的那一步没有记忆**。
+  const s = makeSession("s1", {});
   const cache = cacheOf();
   const recallFn = fakeRecall(ROWS);
-
-  const step1 = await composeInjection({ session: s, cache, recallFn });
-  const step2 = await composeInjection({ session: s, cache, recallFn });
-  const step3 = await composeInjection({ session: s, cache, recallFn });
-
-  // 三步都拿到了记忆 —— 这是关键。第一版 step2 会返回 null。
-  assert.ok(step1, "step1 必须有记忆");
-  assert.ok(step2, "step2 也必须有记忆（第一版在这里 return null 了）");
-  assert.ok(step3, "step3 同理");
-  assert.equal(recallFn.calls.length, 1, "任务没变，只该召回一次");
+  const claimed = [{ role: "user", id: "u1", content: [{ type: "text", text: "重启飞书桥" }] }];
+  const msg = await composeInjection({ session: s, cache, recallFn, claimedMessages: claimed });
+  assert.ok(msg, "第 1 步必须有记忆（第一版这里是 null）");
+  assert.equal(recallFn.calls[0], "重启飞书桥", "query 必须来自 claimed messages");
 });
 
-test("每步注入的消息都带合法的 source（缺了会整轮崩）", async () => {
-  const s = makeSession("step2", { userMessages: ["问题"] });
+test("同内容不重复注入（decision.messages 会落盘，重复会堆积）", async () => {
+  const s = makeSession("s2", { userMessages: ["重启飞书桥"] });
   const cache = cacheOf();
   const recallFn = fakeRecall(ROWS);
-  for (let i = 0; i < 3; i += 1) {
-    const msg = await composeInjection({ session: s, cache, recallFn });
-    assert.equal(msg.source.kind, A1_SOURCE_KIND);
-    assert.ok(msg.source.summary);
-    assert.ok(msg.content[0].text.includes("相关记忆"));
-  }
+  const first = await composeInjection({ session: s, cache, recallFn });
+  const second = await composeInjection({ session: s, cache, recallFn });
+  assert.ok(first, "第一次要注入");
+  assert.equal(second, null, "同内容第二次不该再注入（历史里已经有了）");
+  assert.equal(recallFn.calls.length, 1, "也不该重复召回");
 });
+
+test("注入消息带合法 source（缺了会整轮崩）", async () => {
+  const s = makeSession("s3", { userMessages: ["问题"] });
+  const cache = cacheOf();
+  const recallFn = fakeRecall(ROWS);
+  const msg = await composeInjection({ session: s, cache, recallFn });
+  assert.equal(msg.source.kind, A1_SOURCE_KIND);
+  assert.ok(msg.source.summary);
+  assert.ok(msg.content[0].text.includes("相关记忆"));
+});
+
 
 test("任务变了就重新召回", async () => {
   const s = makeSession("step3", { userMessages: ["第一个任务"] });
@@ -242,10 +248,11 @@ test("任务变了就重新召回", async () => {
   await composeInjection({ session: s, cache, recallFn });
   assert.equal(recallFn.calls.length, 1);
 
-  s.append("user/message", { role: "user", id: "u9", content: [{ type: "text", text: "第二个任务" }] }, { surfaceOp: "append" });
-  await composeInjection({ session: s, cache, recallFn });
+  const claimed = [{ role: "user", id: "u9", content: [{ type: "text", text: "第二个任务" }] }];
+  const again = await composeInjection({ session: s, cache, recallFn, claimedMessages: claimed });
   assert.equal(recallFn.calls.length, 2, "换了任务必须重新召回");
   assert.equal(recallFn.calls[1], "第二个任务");
+  assert.ok(again, "换了任务必须重新注入");
 });
 
 test("缓存按会话隔离（另一个会话不会复用别人的记忆）", async () => {
