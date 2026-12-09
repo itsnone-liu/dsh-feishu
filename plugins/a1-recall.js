@@ -40,6 +40,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { installMemoryTools } from "./memory-tools.js";
+import { installNoteTools } from "./cognition-note.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -76,6 +77,18 @@ const DEFAULTS = Object.freeze({
   /** 查询入口 CLI 与单次字符上限。 */
   memoryCliPath: "/root/dsh-ws/dsh-learning/cli/memory.mjs",
   memoryMaxChars: 800,
+  /**
+   * 是否注册认知线索工具（方案 §5-2）。
+   *
+   * 线索是**写**入的：Agent 在正常任务里形成新联想/矛盾感时随手记下，
+   * 它是研究材料，不是新的 active 方法论。
+   *
+   * 默认开——不记线索就永远没有原材料给反思/重构用。
+   */
+  noteTools: true,
+  /** 线索 CLI 与单条正文上限。 */
+  noteCliPath: "/root/dsh-ws/dsh-learning/cli/note.mjs",
+  noteMaxChars: 600,
 });
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -288,6 +301,25 @@ export class A1Recall extends Service {
       });
     }
 
+    // 认知线索工具（方案 §5-2）。与 memory 工具**分开注册**——
+    // 一个是只读查询，一个是写入，权限面与失败处理都不同。
+    if (this.config.noteTools) {
+      const noteCfg = {
+        cliPath: this.config.noteCliPath,
+        dbPath: this.config.dbPath,
+        machine: this.config.machine,
+        project: this.config.project,
+        maxChars: this.config.noteMaxChars,
+      };
+      ctx.inject(["tools"], (toolsCtx) => {
+        try {
+          installNoteTools(toolsCtx, noteCfg);
+        } catch (error) {
+          console.log(`[a1-recall] note tools failed: ${error?.message ?? error}`);
+        }
+      });
+    }
+
     ctx.on("agent/pre-step", async (payload, next) => {
       const decision = await next();
       if (decision?.kind !== "enter") return decision;
@@ -387,6 +419,9 @@ export const Config = z.object({
   memoryTools: z.boolean().default(DEFAULTS.memoryTools),
   memoryCliPath: z.string().default(DEFAULTS.memoryCliPath),
   memoryMaxChars: z.number().step(1).min(100).default(DEFAULTS.memoryMaxChars),
+  noteTools: z.boolean().default(DEFAULTS.noteTools),
+  noteCliPath: z.string().default(DEFAULTS.noteCliPath),
+  noteMaxChars: z.number().step(1).min(100).default(DEFAULTS.noteMaxChars),
 });
 
 export default A1Recall;
