@@ -53,7 +53,33 @@ async function remoteEnv() {
 // ⚠️ 远端的值**优先**于进程环境。
 // 本机 shell 里常驻着生产桥的 FEISHU_APP_SECRET（source /etc/dsh.env 带进来的），
 // 它对 MINGT 的小白马 bot 无效 ⇒ "app secret invalid"。
-const env = { ...process.env, ...(await remoteEnv()) };
+// ⚠️ 凭据来源可切换：
+//   - 默认：MINGT 上 CI 桥的 bot（但**飞书 bot 收不到自己发的消息** ⇒ 没法驱动）
+//   - --prod：用**生产桥**的 bot 发送 —— 白马群里生产桥也是成员，
+//     所以它发出去的消息 CI 桥**能收到**。
+//     ⚠️ 这只发 API 请求，**不碰生产桥进程**。
+const useProd = process.argv.includes('--prod');
+
+/**
+ * 生产桥（Linux，本机）的 bot 凭据。
+ *
+ * 从 `/root/.dsh/feishu/restart-now.sh` 里读 —— 那是生产桥启动时用的那份环境。
+ * ⚠️ 只**读凭据发 API 请求**，不碰生产桥进程本身。
+ */
+function prodEnv() {
+  const out = {};
+  try {
+    const text = readFileSync("/root/.dsh/feishu/restart-now.sh", "utf8");
+    for (const m of text.matchAll(/FEISHU_APP_(ID|SECRET)=([^\s"]+)/g)) {
+      out[`FEISHU_APP_${m[1]}`] = m[2];
+    }
+  } catch { /* 没有就用进程环境 */ }
+  return out;
+}
+
+const env = useProd
+  ? { ...process.env, ...prodEnv() }
+  : { ...process.env, ...(await remoteEnv()) };
 const APP_ID = env.FEISHU_APP_ID;
 const APP_SECRET = env.FEISHU_APP_SECRET;
 if (!APP_ID || !APP_SECRET) {
