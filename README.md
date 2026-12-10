@@ -9,8 +9,14 @@
                               └─ ~/.dsh/sessions/…  ← 与 dsh web 共享，跨端 resume
 ```
 
-**桥零记忆**：chat_id ↔ session 的绑定表是它唯一的路由状态；对话历史、compaction、
+**桥本身零记忆**：chat_id ↔ session 的绑定表是它唯一的路由状态；对话历史、compaction、
 resume 全部由 DSH session 层拥有。
+
+> ⚠️ **2026-12-10 更新**：桥上现在**挂了体系 A 的记忆插件**（`a1-recall` +
+> `cognition-note` + `reflection-opportunity`），记忆由 `dsh-learning` 提供
+> （不在桥里）。所以"零记忆"指的是**桥不自己存记忆**，不是"对话里没有记忆注入"。
+>
+> 记忆机制的文档在 `dsh-learning/docs/`（30 篇，含第一阶段结案 `docs/30-phase1-closeout.md`）。
 
 ## 功能（V0.3，已实现）
 
