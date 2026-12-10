@@ -106,6 +106,17 @@ function parseCliOutput(stdout, stderr) {
   }
 }
 
+/**
+ * ⚠️ **已注册过的工具名**（按 ctx 记，不是模块级）。
+ *
+ * 实测（2026-12-10，芒种）：DSH 的 `ctx.inject(["tools"], cb)` 回调
+ * **会执行多次**（每个 agent / scope 一次）⇒ 第二次 `tools.register` 抛
+ * `tool "reflection_opportunity" is already registered`。
+ *
+ * 症状很误导：日志看起来像"两个插件打架"，实际是**同一个插件装了两遍**。
+ */
+const INSTALLED = Symbol.for("dsh-feishu.reflection-opportunity.installed");
+
 export function installOpportunityTools(ctx, config = {}) {
   const cfg = {
     ...DEFAULTS,
@@ -232,7 +243,17 @@ export function installOpportunityTools(ctx, config = {}) {
     },
   };
 
+  // 幂等：同一个 ctx 上不重复注册（DSH 的 inject 回调会按 agent/scope 执行多次）。
+  // 见 cognition-note.js 里的同款说明（芒种上实测踩到）。
+  if (!ctx[INSTALLED]) {
+    ctx[INSTALLED] = new Set();
+  }
+  if (ctx[INSTALLED].has("reflection_opportunity")) {
+    console.log("[reflection-opportunity] already installed — skipped (idempotent)");
+    return () => {};
+  }
   const disposers = [tools.register(addDef), tools.register(listDef)];
+  ctx[INSTALLED].add("reflection_opportunity");
   console.log("[reflection-opportunity] registered reflection_opportunity, reflection_opportunity_list");
   return () => {
     for (const d of disposers) if (typeof d === "function") d();
@@ -270,7 +291,13 @@ export class ReflectionOpportunity extends Service {
       try {
         installOpportunityTools(toolsCtx, cfg);
       } catch (error) {
-        console.log(`[reflection-opportunity] tool install failed: ${error?.message ?? error}`);
+        // ⚠️ 2026-12-10（芒种实测）：与别处同时注册同一批工具 ⇒ 撞车。
+        //   工具已经装上了（另一份），这不是故障，只是重复。
+        if (/already registered/i.test(String(error?.message ?? error))) {
+          console.log("[reflection-opportunity] tools already registered elsewhere — skipped");
+        } else {
+          console.log(`[reflection-opportunity] tool install failed: ${error?.message ?? error}`);
+        }
       }
     });
   }

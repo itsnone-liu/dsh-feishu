@@ -83,6 +83,20 @@ function parseCliOutput(stdout, stderr) {
   }
 }
 
+/**
+ * ⚠️ **已注册过的工具名**（按 ctx 记，不是模块级）。
+ *
+ * 实测（2026-12-10，芒种）：DSH 的 `ctx.inject(["tools"], cb)` 回调
+ * **会执行多次**（每个 agent / scope 一次）⇒ 同一个插件的 install 函数
+ * 被调多次 ⇒ 第二次 `tools.register` 抛
+ * `tool "memory_search" is already registered`。
+ *
+ * 症状很误导：日志看起来像"两个插件打架"，实际是**同一个插件装了两遍**。
+ *
+ * ⇒ 记在 ctx 上（不是模块级：模块级会跨测试/跨 profile 污染）。
+ */
+const INSTALLED = Symbol.for("dsh-feishu.memory-tools.installed");
+
 export function installMemoryTools(ctx, config = {}) {
   const cfg = { ...DEFAULTS, ...Object.fromEntries(
     Object.entries(config ?? {}).filter(([, v]) => v !== undefined && v !== null),
@@ -207,7 +221,17 @@ export function installMemoryTools(ctx, config = {}) {
     },
   };
 
+  // 幂等：同一个 ctx 上不重复注册（DSH 的 inject 回调会按 agent/scope 执行多次）。
+  // 见 cognition-note.js 里的同款说明（芒种上实测踩到）。
+  if (!ctx[INSTALLED]) {
+    ctx[INSTALLED] = new Set();
+  }
+  if (ctx[INSTALLED].has("memory_search")) {
+    console.log("[memory-tools] already installed — skipped (idempotent)");
+    return () => {};
+  }
   const disposers = [tools.register(searchDef), tools.register(getDef)];
+  ctx[INSTALLED].add("memory_search");
   console.log("[memory-tools] registered memory_search, memory_get");
   return () => {
     for (const d of disposers) if (typeof d === "function") d();

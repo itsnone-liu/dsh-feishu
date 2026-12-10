@@ -97,9 +97,15 @@ const DEFAULTS = Object.freeze({
    * 线索是**写**入的：Agent 在正常任务里形成新联想/矛盾感时随手记下，
    * 它是研究材料，不是新的 active 方法论。
    *
-   * 默认开——不记线索就永远没有原材料给反思/重构用。
+   * ⚠️ 2026-12-10（芒种实测）：默认**关**。
+   *
+   * 原因：这个工具**本来就该独立挂载**（cognition-note.js）。
+   * CI profile 不挂 a1-recall 时也需要它；挂了 a1-recall 的 profile
+   * 再由 a1-recall 注册一次 ⇒ 撞名（两个插件谁先加载取决于加载顺序）。
+   *
+   * ⇒ 统一由独立挂载提供。需要时开这个开关（且别再独立挂）。
    */
-  noteTools: true,
+  noteTools: false,
   /** 线索 CLI 与单条正文上限。 */
   noteCliPath: "/root/dsh-ws/dsh-learning/cli/note.mjs",
   noteMaxChars: 600,
@@ -146,9 +152,16 @@ const DEFAULTS = Object.freeze({
    * 程序**不做任何判定**（方案 §6.2）：类型、摘要、证据都由 Agent 给，
    * 程序只校验合法性、存下来、合并重复。
    *
-   * 默认开——不报告就永远没有"项目刚完成"这种最鲜鲜的反思时机。
+   * ⚠️ 2026-12-10（芒种实测）：默认**关**。
+   *
+   * 原因：这个工具**独立挂载**（`plugins/reflection-opportunity.js` 作为一个
+   * 独立的 Service）。两边都注册会撞：
+   *   `tool "reflection_opportunity" is already registered`
+   *
+   * 而且**谁先加载不确定**（取决于 patch 的顺序）⇒ 谁都可能失败。
+   * ⇒ 职责归独立插件，这里默认关；需要时显式开（且别再独立挂）。
    */
-  opportunityTools: true,
+  opportunityTools: false,
   /** 反思 CLI 与 Agent 作用域（多个 Agent 共库时区分事件）。 */
   opportunityCliPath: "/root/dsh-ws/dsh-learning/cli/reflect.mjs",
   opportunityAgentScope: "",

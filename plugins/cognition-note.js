@@ -89,6 +89,25 @@ function parseCliOutput(stdout, stderr) {
   }
 }
 
+/**
+ * ⚠️ **已注册过的工具名**（按 ctx 记，不是模块级）。
+ *
+ * ## 为什么需要它
+ *
+ * 实测（2026-12-10，芒种）：DSH 的 `ctx.inject(["tools"], cb)` 回调
+ * **会执行多次**（每个 agent / scope 一次）⇒ 同一个插件的 install 函数
+ * 被调多次 ⇒ 第二次 `tools.register` 抛
+ * `tool "cognition_note" is already registered`。
+ *
+ * 症状很误导：日志看起来像"两个插件打架"，实际是**同一个插件装了两遍**。
+ *
+ * ⇒ 记住已注册的名字，重复调用直接跳过（幂等）。
+ *
+ * ⚠️ 记在 **ctx 上**而不是模块级：模块级会跨测试/跨 profile 污染
+ * （测试里换个 fake ctx 就"已经装过了"）。
+ */
+const INSTALLED = Symbol.for("dsh-feishu.cognition-note.installed");
+
 export function installNoteTools(ctx, config = {}) {
   const cfg = {
     ...DEFAULTS,
@@ -212,7 +231,16 @@ export function installNoteTools(ctx, config = {}) {
     },
   };
 
+  // 幂等：同一个 ctx 上不重复注册（DSH 的 inject 回调会按 agent/scope 执行多次）。
+  if (!ctx[INSTALLED]) {
+    ctx[INSTALLED] = new Set();
+  }
+  if (ctx[INSTALLED].has("cognition_note")) {
+    console.log("[cognition-note] already installed — skipped (idempotent)");
+    return () => {};
+  }
   const disposers = [tools.register(addDef), tools.register(listDef)];
+  ctx[INSTALLED].add("cognition_note");
   console.log("[cognition-note] registered cognition_note, cognition_note_list");
   return () => {
     for (const d of disposers) if (typeof d === "function") d();
@@ -250,7 +278,14 @@ export class CognitionNote extends Service {
       try {
         installNoteTools(toolsCtx, cfg);
       } catch (error) {
-        console.log(`[cognition-note] tool install failed: ${error?.message ?? error}`);
+        // ⚠️ 2026-12-10（芒种实测）：这个插件可能与别处**同时**注册同一批工具
+        //   （比如 a1-recall 也注册 cognition_note）⇒ 撞车。
+        //   工具已经装上了（另一份），所以这不是故障，只是重复。
+        if (/already registered/i.test(String(error?.message ?? error))) {
+          console.log("[cognition-note] tools already registered elsewhere — skipped");
+        } else {
+          console.log(`[cognition-note] tool install failed: ${error?.message ?? error}`);
+        }
       }
     });
   }
