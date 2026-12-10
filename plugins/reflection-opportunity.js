@@ -41,6 +41,7 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { Service } from "@deepseek-ai/cordis";
 
 const execFileAsync = promisify(execFile);
 
@@ -238,4 +239,42 @@ export function installOpportunityTools(ctx, config = {}) {
   };
 }
 
+/**
+ * 独立挂载的 Service（和 `cognition-note.js` 同样的形状）。
+ *
+ * ## 为什么需要它
+ *
+ * CI profile（MINGT）**不挂 a1-recall**（它既不挂 evolve 也不挂注入），
+ * 只挂独立的 `cognition-note`。如果反思机会工具只能通过 a1-recall 挂载，
+ * 它在 CI 上就不可用 —— 而 CI 恰恰是最需要它的（专业目标 Agent）。
+ *
+ * ⚠️ 教训（2026-12-10）：插件挂载的**位置**和工具的**可用性**是两件事。
+ * 我第一版只把工具接进 a1-recall，写完就说"Agent 能报告机会了"——
+ * 实际上 CI 上根本没有这个工具。
+ */
+export class ReflectionOpportunity extends Service {
+  constructor(ctx, config = {}) {
+    // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
+    super(ctx, "reflectionOpportunity");
+    const cfg = {
+      ...DEFAULTS,
+      ...Object.fromEntries(
+        Object.entries(config ?? {}).filter(([, v]) => v !== undefined && v !== null),
+      ),
+    };
+    this.config = cfg;
+    console.log(`[reflection-opportunity] plugin loaded (db=${cfg.dbPath})`);
+    if (cfg.enabled === false) return;
+
+    ctx.inject(["tools"], (toolsCtx) => {
+      try {
+        installOpportunityTools(toolsCtx, cfg);
+      } catch (error) {
+        console.log(`[reflection-opportunity] tool install failed: ${error?.message ?? error}`);
+      }
+    });
+  }
+}
+
+export default ReflectionOpportunity;
 export { DEFAULTS as OPPORTUNITY_TOOL_DEFAULTS, TYPES };

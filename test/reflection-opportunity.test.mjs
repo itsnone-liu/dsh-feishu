@@ -15,6 +15,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ReflectionOpportunity,
   installOpportunityTools,
   OPPORTUNITY_TOOL_DEFAULTS,
   TYPES,
@@ -58,6 +59,8 @@ function fakeCtx() {
 }
 
 const REAL_CLI = "/root/dsh-ws/dsh-learning/cli/reflect.mjs";
+/** 生产学习库（只读路径用它；写路径用临时库）。 */
+const REAL_DB = "/root/.dsh-learning/learning.db";
 const MACHINE = "RainYun-c438TDGn@a12679365b7f";
 const PROJECT = "stock-selector-v2";
 
@@ -219,9 +222,53 @@ test("CLI 路径错误时抛出可读错误（回合不崩）", async () => {
   );
 });
 
+
+/**
+ * 假的 cordis Context（独立挂载用）。
+ *
+ * `reflect` 是 cordis 的 Service 基类构造函数会调的
+ * （`this.ctx.reflect.provide(name, self, check)`）—— 少了它就抛
+ * "Cannot read properties of undefined (reading 'provide')"。
+ */
+function fakeServiceCtx(registered) {
+  return {
+    reflect: { provide: () => {} },
+    inject: (deps, cb) => {
+      const toolsService = {
+        register: (def) => { registered.set(def.name, def); return () => registered.delete(def.name); },
+      };
+      cb({ tools: toolsService, register: toolsService.register });
+    },
+    logger: { warn: () => {}, info: () => {} },
+  };
+}
+
 test("默认值合理", () => {
   assert.equal(OPPORTUNITY_TOOL_DEFAULTS.enabled, true);
   assert.ok(OPPORTUNITY_TOOL_DEFAULTS.cliPath.endsWith("cli/reflect.mjs"));
+});
+
+// ── 独立挂载（CI profile 的用法）────────────────────────────────────
+//
+// ⚠️ CI profile（MINGT）**不挂 a1-recall** —— 如果这个工具只能通过
+// a1-recall 挂载，它在 CI 上就不可用，而 CI 恰恰最需要它。
+
+test("可以独立挂载：ReflectionOpportunity 用 ctx.inject 注册工具", async () => {
+  const { ReflectionOpportunity } = await import("../plugins/reflection-opportunity.js");
+  const registered = new Map();
+  const ctx = {
+    reflect: { provide: () => {} },
+    inject: (deps, cb) => {
+      const toolsService = {
+        register: (def) => { registered.set(def.name, def); return () => registered.delete(def.name); },
+      };
+      cb({ tools: toolsService, register: toolsService.register });
+    },
+    logger: { warn: () => {}, info: () => {} },
+  };
+  new ReflectionOpportunity(ctx, { cliPath: REAL_CLI, dbPath: REAL_DB });
+  assert.deepEqual([...registered.keys()].sort(),
+    ["reflection_opportunity", "reflection_opportunity_list"]);
 });
 
 runAll();
