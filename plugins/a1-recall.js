@@ -358,6 +358,17 @@ export async function composeInjection({
   });
 }
 
+
+/**
+ * 这个错误是不是"工具名已被注册"？
+ *
+ * dsh-tools 的 `register()` 在重名时抛：
+ *   `tool "cognition_note" is already registered (for a per-agent variant, ...)`
+ */
+function isAlreadyRegistered(error) {
+  return /already registered/.test(String(error?.message ?? error));
+}
+
 export class A1Recall extends Service {
   constructor(ctx, config = {}) {
     // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
@@ -413,7 +424,15 @@ export class A1Recall extends Service {
         try {
           installNoteTools(toolsCtx, noteCfg);
         } catch (error) {
-          console.log(`[a1-recall] note tools failed: ${error?.message ?? error}`);
+          // ⚠️ 2026-12-10（实测）：cognition-note / reflection-opportunity 可能已经
+          // **独立挂载**（CI profile 就是这样）⇒ 这里再注册一次会失败：
+          //   `tool "cognition_note" is already registered`
+          // 工具本身仍然装上了（独立挂载那份），所以这**不是故障**，只是重复。
+          if (isAlreadyRegistered(error)) {
+            console.log("[a1-recall] note tools already registered elsewhere — skipped");
+          } else {
+            console.log(`[a1-recall] note tools failed: ${error?.message ?? error}`);
+          }
         }
       });
     }
@@ -436,7 +455,11 @@ export class A1Recall extends Service {
         try {
           installOpportunityTools(toolsCtx, oppCfg);
         } catch (error) {
-          console.log(`[a1-recall] opportunity tools failed: ${error?.message ?? error}`);
+          if (isAlreadyRegistered(error)) {
+            console.log("[a1-recall] opportunity tools already registered elsewhere — skipped");
+          } else {
+            console.log(`[a1-recall] opportunity tools failed: ${error?.message ?? error}`);
+          }
         }
       });
     }
