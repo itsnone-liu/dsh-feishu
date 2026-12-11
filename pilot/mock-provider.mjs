@@ -56,6 +56,13 @@ const LOG = arg("log", "/tmp/mock-provider.log");
 const CONTROL = arg("control", process.env.MOCK_PROVIDER_CONTROL || "");
 
 let requestSeq = 0;
+/** toolCallOnce 模式的计次器（控制文件每次重读，计数必须放这里）。 */
+let toolCallIssued = 0;
+/**
+ * behaviors 的游标：行为**用过即消耗**。
+ * ⚠️ 控制文件每次请求都重读 ⇒ 计数必须放模块级（放 control 对象里会丢）。
+ */
+let behaviorCursor = 0;
 
 function readControl() {
   if (!CONTROL || !existsSync(CONTROL)) return { behaviors: [], usage: {} };
@@ -94,8 +101,20 @@ const server = createServer((req, res) => {
 
     const control = readControl();
     const behaviors = Array.isArray(control.behaviors) ? control.behaviors : [];
-    // 行为按顺序施加；用过的从队列里移除（外部脚本负责重写文件）。
-    const behavior = behaviors.length ? behaviors[0] : "ok";
+    // ⚠️ 行为按顺序施加，**用过即消耗**（否则 ["429","429","ok"] 会让每一次
+    //    请求都拿到 behaviors[0]="429" ⇒ 永远走不到 "ok"）。
+    //    2026-12-12 实测踩到：retry-429 场景 7 次请求全部 429，DSH 一直重试。
+    //    ⇒ 用模块级游标记录"已经施加到第几个"。
+    let behavior = "ok";
+    // ⚠️ 行为只施加到**补全请求**（POST /v1/chat/completions）。
+    //    GET /v1/models 是模型发现握手——让它吃 429 会把行为序列提前消耗掉
+    //    （2026-12-12 实测：retry 场景的第一个 429 被 GET 吃掉，
+    //    真正的对话请求反而拿到 "ok"，测不到重试）。
+    const isCompletionReq = req.url.includes("/chat/completions");
+    if (behaviors.length && isCompletionReq) {
+      behavior = behaviors[Math.min(behaviorCursor, behaviors.length - 1)];
+      behaviorCursor += 1;
+    }
 
     const messages = parsed.messages ?? [];
     const entry = {
@@ -156,14 +175,45 @@ const server = createServer((req, res) => {
     const promptTokens = usage.prompt_tokens ?? entry.estimatedInputTokens;
     const completionTokens = usage.completion_tokens ?? 12;
     const content = usage.content ?? "mock-ok";
-    record({ ...entry, outcome: "ok", usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens } });
+    // ⚠️ 2026-12-12 修：tool-call 分支会**再记一条** ok+toolcall。
+    //   原实现在这里先记了一条 "ok"，导致同一个物理请求在日志里出现两条
+    //   ⇒ 对账时"物理请求数"翻倍，看起来像 llm/stream 漏计。
+    //   ⇒ 记账统一放到最后：这里只准备字段，不写日志。
+    const baseEntry = { ...entry, usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens } };
 
     // ⚠️ 可选的"工具调用"模式：让 mock 像模型一样请求调用 subagent 工具。
     // 用法：control.toolCall = { name: "subagent", arguments: {...} }
     // 这让"并发子 Agent"场景能被真实触发（否则模型只会回一句 mock-ok）。
-    const toolCall = control.toolCall ?? null;
+    //
+    // ⚠️⚠️ 2026-12-12 踩坑：`toolCall` 是**粘性**的——每次请求都返回同一个
+    // tool call ⇒ 父 Agent 每轮都再拉一批子 Agent ⇒ 无限循环
+    // （实测 13,298 次物理请求，把会话撑到 1,491 条 message）。
+    // ⇒ 新增 `toolCallOnce`：只在**前 N 次**请求返回 tool call，之后回到普通回答。
+    // 并发场景用它限制子 Agent 数量。
+    const toolCallAll = control.toolCall ?? null;
+    const toolCallOnceN = Number(control.toolCallOnce ?? 0);
+    let toolCall = null;
+    // ⚠️ 只对**真正的补全请求**发 tool call。
+    //   GET /v1/models 是模型发现（provider 握手），不是对话；
+    //   若对它也发 tool call，会把 toolCallOnce 的额度提前用光
+    //   （2026-12-12 实测：并发场景一次都没触发子 Agent）。
+    const isCompletion = req.url.includes("/chat/completions");
+    if (toolCallAll && isCompletion) {
+      if (toolCallOnceN > 0) {
+        // ⚠️ 控制文件每次请求都重读 ⇒ 计数不能放在 control 对象里
+        //（会随重读丢失）。用模块级计数器。
+        if (toolCallIssued < toolCallOnceN) {
+          toolCall = toolCallAll;
+          toolCallIssued += 1;
+        }
+      } else {
+        toolCall = toolCallAll;
+      }
+    }
     if (toolCall) {
-      record({ ...entry, outcome: "ok+toolcall" });
+      // ⚠️ 每个物理请求只记**一条**日志（2026-12-12 修：
+      //   原来这里记一条 ok+toolcall，上面又记了一条 ok ⇒ 同一个请求两条日志）。
+      record({ ...baseEntry, outcome: "ok+toolcall" });
       const chunk = (delta, finish) => ({
         id: `mock-${entry.seq}`,
         object: "chat.completion.chunk",
@@ -207,6 +257,7 @@ const server = createServer((req, res) => {
 
     if (parsed.stream) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
+      record({ ...baseEntry, outcome: "ok" });
       // ⚠️ 格式要照 OpenAI 兼容端点：choices[0].delta.content 逐块，
       //    最后一块带 finish_reason + usage
       //    （pi-ai 从 finish_reason 读 stop reason、从末块读用量）。
@@ -235,6 +286,7 @@ const server = createServer((req, res) => {
     }
 
     res.writeHead(200, { "Content-Type": "application/json" });
+    record({ ...baseEntry, outcome: "ok" });
     res.end(JSON.stringify({
       id: `mock-${entry.seq}`,
       object: "chat.completion",

@@ -1,0 +1,35 @@
+# B2-2 预算网关的 headless patch（本地处暑验证用）。
+#
+# 与 probe-headless-patch.yml 同样的约束：
+# ⚠️ llm-pi-ai 这行 base bundle 里已经有了 ⇒ 必须用**定向覆盖**（同 id），
+#    不能用 - insert:（会变成同 id 两项，DSH 会报
+#    "disabling profile plugin row ... cannot be validated"）。
+- id: llm-pi-ai
+  config:
+    providers:
+      mock-a:
+        apiKeyEnv: MOCK_PROVIDER_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:18791/v1
+        defaultContextWindow: 128000
+        models:
+          - id: mock-model-a
+            name: Mock Model A
+            contextWindow: 128000
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: mock-a
+    model: mock-model-a
+
+- insert:
+    - id: budget-gate
+      name: /root/dsh-ws/dsh-feishu/plugins/budget-gate.js
+      config:
+        enabled: true
+        repoRoot: /root/project/workspace/cognitive-investor
+        pythonBin: python3
+        budgetDb: /tmp/b2-2-budget/budget.db
+        logPath: /tmp/b2-2-budget/gate.jsonl
+        defaultMaxTokens: 8192
