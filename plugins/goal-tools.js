@@ -1,0 +1,552 @@
+/**
+ * goal_search / goal_get / goal_propose / goal_revise / goal_set_status
+ * —— Agent 可主动调用的目标管理工具（系统 B）。
+ *
+ * ## 与 memory-tools 的同构
+ *
+ * 系统 A（记忆）→ dsh-learning（JS）→ memory-tools.js 薄适配
+ * 系统 B（目标）→ cognitive-investor/ci/v3/goals.py（Python）→ 这里的薄适配
+ *
+ * 能力全在 Python 侧（检索、状态机、引用完整性检查），这里只做：
+ *   参数校验 → execFile 调 python CLI → 把 JSON 交给模型。
+ *
+ * ## 工具名
+ *
+ * 用下划线（`goal_search` 等）——OpenAI 兼容端点的函数名不接受点号。
+ *
+ * @module dsh-feishu/plugins/goal-tools
+ */
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { Service } from "@deepseek-ai/cordis";
+
+const execFileAsync = promisify(execFile);
+
+/** 工具返回值是纯文本（模型直接读）。 */
+const stringOutput = {
+  schema: { type: "string" },
+  render: (_args, value) => [{ type: "text", text: value }],
+};
+
+const DEFAULTS = Object.freeze({
+  enabled: true,
+  /** cognitive-investor 仓库根——python -m ci.v3.goal_cli 需要在这里跑。 */
+  repoRoot: "/root/project/workspace/cognitive-investor",
+  /** python 解释器。 */
+  pythonBin: "python3",
+  /** 目标库路径：空则交给 CLI 按 DSH_V3_ROOT/data/goals.db 自己解析。 */
+  goalsDb: "",
+  /** V3 工作区根。 */
+  dshV3Root: "/root/.dsh-v3",
+  /** 单次返回的字符上限。 */
+  maxChars: 4000,
+  timeoutMs: 30_000,
+});
+
+/**
+ * 工具描述。
+ *
+ * 按 memory-tools 的原则：不说"何时必须调用"，只说明它是什么、能干什么。
+ */
+
+const SEARCH_DESCRIPTION = [
+  "搜自己的目标。适合：想找某个方向以前有没有做过；",
+  "不确定某个研究方向是不是新的；想看有哪些方向还挂着但暂时没推进。",
+  "参数 query 用空格分隔多个关键词，取交集。",
+  "返回目标摘要列表（id、标题、状态）。需要详情再用 goal_get。",
+].join("");
+
+const GET_DESCRIPTION = [
+  "取单个目标的完整详情：当前状态、期望状态、为什么值得做、引用了哪些认知、",
+  "什么情况下该退役、子目标、事件流、关联任务。",
+  "先用 goal_search 拿到 id，再用这个展开。",
+].join("");
+
+const PROPOSE_DESCRIPTION = [
+  "提出一个新目标。目标是你自己提出并维护的长期方向，不是用户布置的任务清单。",
+  "cognition_refs 是硬要求：目标必须建立在真实的认知上，引用不存在的认知会被拒。",
+  "falsifier_or_retire 也很重要：想清楚什么情况下这个方向不值得继续，",
+  "否则你会无限期耗在一条死胡同上。",
+  "activate 设为 true 则直接进入 active 状态，否则保持 proposed 待你自己后续激活。",
+  "目标的价值由你自己判断——续跑成本低不等于方向值得做。",
+].join("");
+
+const REVISE_DESCRIPTION = [
+  "修订已有目标。你可以在推进过程中更新标题、期望状态、为什么值得做、",
+  "退役条件、不确定性、依赖、审查条件等任何字段。",
+  "至少要给一个要改的字段。修订不会自动改变目标状态——那要用 goal_set_status。",
+  "每次修订会生成一条事件记录，保留完整的变更历史。",
+].join("");
+
+const SET_STATUS_DESCRIPTION = [
+  "改目标状态。六个状态：proposed（刚提出）→ active（正在推进）→",
+  "blocked（被外部阻塞）/ suspended（自己暂缓）/ achieved（达成）/ retired（退役）。",
+  "一个重要方向可能因为暂时缺资源而休眠（suspended），这不代表它没价值；",
+  "外部条件变化后可以再激活它。",
+  "放弃一个目标是合法且重要的决定：研究价值不足时应当退役它，",
+  "不要因为已经花了很多时间就硬撑。retired 状态必须给 reason。",
+].join("");
+
+/** 合法的目标状态。 */
+const VALID_STATUSES = new Set([
+  "proposed", "active", "blocked", "suspended", "achieved", "retired",
+]);
+
+/** 把子进程的 JSON 输出解析出来；非 JSON 直接当错误抛出（含 stderr 摘要）。 */
+function parseCliOutput(stdout, stderr) {
+  const text = String(stdout ?? "").trim();
+  try {
+    return JSON.parse(text);
+  } catch {
+    const head = (text || String(stderr ?? "")).split("\n").slice(0, 6).join("\n");
+    throw new Error(`目标 CLI 返回了非 JSON 输出：${head || "(空)"}`);
+  }
+}
+
+/**
+ * 从失败的子进程里取出**真正的**错误原因。
+ *
+ * ## 为什么需要它
+ *
+ * goal_cli.py 的契约是：失败时 **stdout** 是 `{"ok":false,"error":"中文原因"}`，
+ * 退出码 2。而 execFile 在退出码非 0 时抛错，**stdout 仍然可用**——
+ * 但默认的错误处理只取 `error.stderr` 和 `error.message`，
+ * 于是那条精心写的中文原因被丢掉了，只剩下一句
+ * "Command failed: python3 -m ci.v3.goal_cli propose --title ..."。
+ *
+ * 实测（2026-12-11 真实链路验证）：反幻觉闸门明明触发了
+ * "引用了不存在的认知"，插件抛出的却是命令行回显，模型看不懂发生了什么。
+ *
+ * ⇒ 所以这里先试 stdout，拿到 `ok:false` 就用它自己的 error 字段。
+ */
+function extractCliError(error) {
+  const stdout = String(error?.stdout ?? "").trim();
+  if (stdout) {
+    try {
+      const parsed = JSON.parse(stdout);
+      if (parsed && parsed.ok === false && parsed.error) return String(parsed.error);
+    } catch {
+      /* 不是 JSON 就退回 stderr */
+    }
+  }
+  const stderr = String(error?.stderr ?? "").trim();
+  return stderr || String(error?.message ?? error);
+}
+
+/** 裁剪超长文本。 */
+function truncate(text, max) {
+  if (!text || text.length <= max) return text;
+  return text.slice(0, max) + `\n\n…（已截断，原文 ${text.length} 字符）`;
+}
+
+/**
+ * ⚠️ **已注册过的工具名**（按 ctx 记，不是模块级）。
+ *
+ * 实测（2026-12-10，芒种）：DSH 的 `ctx.inject(["tools"], cb)` 回调
+ * **会执行多次**（每个 agent / scope 一次）⇒ 同一个插件的 install 函数
+ * 被调多次 ⇒ 第二次 `tools.register` 抛
+ * `tool "goal_search" is already registered`。
+ *
+ * 症状很误导：日志看起来像"两个插件打架"，实际是**同一个插件装了两遍**。
+ *
+ * ⇒ 记在 ctx 上（不是模块级：模块级会跨测试/跨 profile 污染）。
+ */
+const INSTALLED = Symbol.for("dsh-feishu.goal-tools.installed");
+
+export function installGoalTools(ctx, config = {}) {
+  const cfg = {
+    ...DEFAULTS,
+    ...Object.fromEntries(
+      Object.entries(config ?? {}).filter(([, v]) => v !== undefined && v !== null),
+    ),
+  };
+  if (cfg.enabled === false) return null;
+
+  // ⚠️ 两种取法都要防御：cordis 的 Context 是代理，访问**未提供的服务**
+  // 可能直接抛异常（实测：`ctx.get?.("tools") ?? ctx.tools` 在 `??` 右侧
+  // 就炸了，而且 catch 里再碰 `ctx.logger` 会二次抛，把整段吞掉）。
+  let tools = null;
+  try { tools = ctx.tools; } catch { /* 未提供 */ }
+  if (!tools) { try { tools = ctx.get?.("tools"); } catch { /* 同上 */ } }
+  if (!tools || typeof tools.register !== "function") {
+    try { ctx.logger?.warn?.("goal tools not registered: tools service unavailable"); } catch { /* ignore */ }
+    console.log("[goal-tools] not registered (tools service unavailable)");
+    return null;
+  }
+
+  /** CLI 所需的环境变量。 */
+  const env = () => {
+    const e = { ...process.env, DSH_V3_ROOT: cfg.dshV3Root };
+    if (cfg.goalsDb) e.CI_GOALS_DB = cfg.goalsDb;
+    return e;
+  };
+
+  async function runCli(args, exec) {
+    if (exec?.signal?.aborted) throw new Error("目标 CLI 已取消");
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        cfg.pythonBin,
+        ["-m", "ci.v3.goal_cli", ...args],
+        {
+          cwd: cfg.repoRoot,
+          timeout: cfg.timeoutMs,
+          env: env(),
+          maxBuffer: 1 << 20,
+        },
+      );
+      return parseCliOutput(stdout, stderr);
+    } catch (error) {
+      if (exec?.signal?.aborted) throw error;
+      // ⚠️ CLI 失败时**原因在 stdout**（{"ok":false,"error":"..."}），
+      //    不在 stderr。直接用 error.message 会只剩命令行回显，模型看不懂。
+      const reason = extractCliError(error);
+      throw new Error(`目标 CLI 调用失败：${reason}`);
+    }
+  }
+
+  // ── 1. goal_search ────────────────────────────────────────────────
+
+  const searchDef = {
+    name: "goal_search",
+    description: SEARCH_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "搜索关键词（空格分隔多个词时取交集）。",
+        },
+        limit: {
+          type: "integer",
+          description: "最多返回几条（默认 10，上限 50）。",
+          minimum: 1,
+          maximum: 50,
+        },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const query = String(args.query ?? "").trim();
+      if (!query) throw new Error("goal_search: query 不能为空");
+      const limit = Math.max(1, Math.min(50, Number(args.limit) || 10));
+      const out = await runCli(["search", "--query", query, "--limit", String(limit)], exec);
+      if (out?.ok === false) throw new Error(`goal_search: ${out.error}`);
+      console.log(`[goal-tools] search "${query.slice(0, 30)}" → ${out.goals?.length ?? 0} 条`);
+      return truncate(JSON.stringify(out), cfg.maxChars);
+    },
+  };
+
+  // ── 2. goal_get ───────────────────────────────────────────────────
+
+  const getDef = {
+    name: "goal_get",
+    description: GET_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: {
+          type: "string",
+          description: "目标 id（形如 gl_xxx）。",
+        },
+      },
+      required: ["goal_id"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      if (!goalId) throw new Error("goal_get: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_get: goal_id 格式不对，应以 gl_ 开头");
+      const out = await runCli(["get", "--id", goalId], exec);
+      if (out?.ok === false) throw new Error(`goal_get: ${out.error}`);
+      console.log(`[goal-tools] get ${goalId} (${out.goal?.status ?? "?"})`);
+      return truncate(JSON.stringify(out), cfg.maxChars);
+    },
+  };
+
+  // ── 3. goal_propose ───────────────────────────────────────────────
+
+  const proposeDef = {
+    name: "goal_propose",
+    description: PROPOSE_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "目标标题，简洁描述要达成什么。",
+        },
+        desired_state: {
+          type: "string",
+          description: "期望状态：具体、可验证的状态描述。",
+        },
+        why_contributes: {
+          type: "string",
+          description: "这个目标怎么服务于根本目标（net_NAV_CAGR 之类）。",
+        },
+        cognition_refs: {
+          type: "string",
+          description: "支撑这个目标的认知 id（逗号分隔）。引用不存在的认知会被拒。",
+        },
+        falsifier_or_retire: {
+          type: "string",
+          description: "什么情况下这个目标应该退役（可证伪的判据）。",
+        },
+        parent_ids: {
+          type: "string",
+          description: "可选：父目标 id（逗号分隔）。",
+        },
+        uncertainty: {
+          type: "string",
+          description: "可选：你对这个目标的确定性评估。",
+        },
+        dependencies: {
+          type: "string",
+          description: "可选：缺少什么资源（逗号分隔）。",
+        },
+        review_condition: {
+          type: "string",
+          description: "可选：什么情况触发重新审查。",
+        },
+        activate: {
+          type: "boolean",
+          description: "是否直接激活（默认 false，保持 proposed）。",
+        },
+      },
+      required: ["title", "desired_state", "why_contributes", "cognition_refs", "falsifier_or_retire"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const title = String(args.title ?? "").trim();
+      const desiredState = String(args.desired_state ?? "").trim();
+      const whyContributes = String(args.why_contributes ?? "").trim();
+      const cognitionRefs = String(args.cognition_refs ?? "").trim();
+      const falsifierOrRetire = String(args.falsifier_or_retire ?? "").trim();
+
+      if (!title) throw new Error("goal_propose: title 不能为空");
+      if (!desiredState) throw new Error("goal_propose: desired_state 不能为空");
+      if (!whyContributes) throw new Error("goal_propose: why_contributes 不能为空");
+      if (!cognitionRefs) throw new Error("goal_propose: cognition_refs 不能为空（必须有至少一条认知引用）");
+      if (!falsifierOrRetire) throw new Error("goal_propose: falsifier_or_retire 不能为空");
+
+      const cliArgs = [
+        "propose",
+        "--title", title,
+        "--desired-state", desiredState,
+        "--why-contributes", whyContributes,
+        "--cognition-refs", cognitionRefs,
+        "--falsifier-or-retire", falsifierOrRetire,
+      ];
+      if (args.parent_ids) cliArgs.push("--parent-ids", String(args.parent_ids));
+      if (args.uncertainty) cliArgs.push("--uncertainty", String(args.uncertainty));
+      if (args.dependencies) cliArgs.push("--dependencies", String(args.dependencies));
+      if (args.review_condition) cliArgs.push("--review-condition", String(args.review_condition));
+      if (args.activate === true) cliArgs.push("--activate");
+
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_propose: ${out.error}`);
+      console.log(`[goal-tools] propose → ${out.goal?.id ?? "?"} (${out.goal?.status ?? "?"})`);
+      return truncate(JSON.stringify(out), cfg.maxChars);
+    },
+  };
+
+  // ── 4. goal_revise ────────────────────────────────────────────────
+
+  const reviseDef = {
+    name: "goal_revise",
+    description: REVISE_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: {
+          type: "string",
+          description: "要修订的目标 id。",
+        },
+        title: {
+          type: "string",
+          description: "可选：新的目标标题。",
+        },
+        desired_state: {
+          type: "string",
+          description: "可选：新的期望状态描述。",
+        },
+        why_contributes: {
+          type: "string",
+          description: "可选：更新为什么值得做。",
+        },
+        cognition_refs: {
+          type: "string",
+          description: "可选：要追加的认知 id（逗号分隔）。会合并进已有引用。",
+        },
+        falsifier_or_retire: {
+          type: "string",
+          description: "可选：新的退役条件。",
+        },
+        uncertainty: {
+          type: "string",
+          description: "可选：更新确定性评估。",
+        },
+        dependencies: {
+          type: "string",
+          description: "可选：更新依赖资源列表（逗号分隔）。",
+        },
+        review_condition: {
+          type: "string",
+          description: "可选：更新审查触发条件。",
+        },
+        reason: {
+          type: "string",
+          description: "可选：修订原因（会记录在事件流里）。",
+        },
+      },
+      required: ["goal_id"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      if (!goalId) throw new Error("goal_revise: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_revise: goal_id 格式不对，应以 gl_ 开头");
+
+      const cliArgs = ["revise", "--id", goalId];
+      const fields = [
+        "title", "desired_state", "why_contributes", "cognition_refs",
+        "falsifier_or_retire", "uncertainty", "dependencies", "review_condition",
+      ];
+      let atLeastOne = false;
+      for (const f of fields) {
+        if (args[f] !== undefined && args[f] !== null && String(args[f]).trim() !== "") {
+          cliArgs.push(`--${f.replace(/_/g, "-")}`, String(args[f]));
+          atLeastOne = true;
+        }
+      }
+      if (!atLeastOne) throw new Error("goal_revise: 至少要给一个要修订的字段");
+
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_revise: ${out.error}`);
+      console.log(`[goal-tools] revise ${goalId} revision=${out.goal?.revision ?? "?"}`);
+      return truncate(JSON.stringify(out), cfg.maxChars);
+    },
+  };
+
+  // ── 5. goal_set_status ────────────────────────────────────────────
+
+  const setStatusDef = {
+    name: "goal_set_status",
+    description: SET_STATUS_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: {
+          type: "string",
+          description: "目标 id。",
+        },
+        status: {
+          type: "string",
+          description: "目标状态：proposed / active / blocked / suspended / achieved / retired。",
+        },
+        reason: {
+          type: "string",
+          description: "可选：变更原因。retired 时必须给。",
+        },
+      },
+      required: ["goal_id", "status"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      const status = String(args.status ?? "").trim().toLowerCase();
+
+      if (!goalId) throw new Error("goal_set_status: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_set_status: goal_id 格式不对，应以 gl_ 开头");
+      if (!status) throw new Error("goal_set_status: status 不能为空");
+      if (!VALID_STATUSES.has(status)) {
+        throw new Error(`goal_set_status: 非法的 status "${status}"，只能是 ${[...VALID_STATUSES].join("/")}`);
+      }
+      if (status === "retired") {
+        const reason = String(args.reason ?? "").trim();
+        if (!reason) throw new Error("goal_set_status: retired 必须给 reason");
+      }
+
+      const cliArgs = ["set_status", "--id", goalId, "--status", status];
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_set_status: ${out.error}`);
+      console.log(`[goal-tools] set_status ${goalId} → ${status} (was ${out.goal?.status ?? "?"})`);
+      return truncate(JSON.stringify(out), cfg.maxChars);
+    },
+  };
+
+  // ── 幂等注册 ─────────────────────────────────────────────────────
+
+  // 幂等：同一个 ctx 上不重复注册（DSH 的 inject 回调会按 agent/scope 执行多次）。
+  // 见 cognition-note.js 里的同款说明（芒种上实测踩到）。
+  if (!ctx[INSTALLED]) {
+    ctx[INSTALLED] = new Set();
+  }
+  if (ctx[INSTALLED].has("goal_search")) {
+    console.log("[goal-tools] already installed — skipped (idempotent)");
+    return () => {};
+  }
+  const disposers = [
+    tools.register(searchDef),
+    tools.register(getDef),
+    tools.register(proposeDef),
+    tools.register(reviseDef),
+    tools.register(setStatusDef),
+  ];
+  ctx[INSTALLED].add("goal_search");
+  console.log("[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, goal_set_status");
+  return () => {
+    for (const d of disposers) if (typeof d === "function") d();
+  };
+}
+
+/**
+ * 独立可挂载的 Service。
+ *
+ * 为什么需要它：和 cognition-note 一样，goal-tools 既能被 profile 独立挂载，
+ * 也能被其他插件当作子模块调用。
+ *
+ * ⚠️ cordis 的 Context 是代理，访问未 inject 的服务会抛异常。
+ * 所以**必须用 ctx.inject**，不能在构造函数里直接取 `tools`。
+ */
+export class GoalTools extends Service {
+  constructor(ctx, config = {}) {
+    // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
+    super(ctx, "goalTools");
+    const cfg = {
+      ...DEFAULTS,
+      ...Object.fromEntries(
+        Object.entries(config ?? {}).filter(([, v]) => v !== undefined && v !== null),
+      ),
+    };
+    this.config = cfg;
+    console.log(`[goal-tools] plugin loaded (repoRoot=${cfg.repoRoot})`);
+    if (cfg.enabled === false) return;
+
+    ctx.inject(["tools"], (toolsCtx) => {
+      try {
+        installGoalTools(toolsCtx, cfg);
+      } catch (error) {
+        // ⚠️ 2026-12-10（芒种实测）：这个插件可能与别处**同时**注册同一批工具
+        //   ⇒ 撞车。工具已经装上了（另一份），所以这不是故障，只是重复。
+        if (/already registered/i.test(String(error?.message ?? error))) {
+          console.log("[goal-tools] tools already registered elsewhere — skipped");
+        } else {
+          console.log(`[goal-tools] tool install failed: ${error?.message ?? error}`);
+        }
+      }
+    });
+  }
+}
+
+export default GoalTools;
+export { DEFAULTS as GOAL_TOOL_DEFAULTS };
