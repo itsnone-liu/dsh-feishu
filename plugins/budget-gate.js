@@ -350,16 +350,35 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
   }
 
   async function settle(reservationId, usage, finished, meta, reserved, startedAt, forcedNote) {
+    // ⚠️ "有没有 usage" 的判据必须**包含缓存命中**：
+    //   一次"全缓存命中"的调用 inputTokens 可能很小甚至为 0，
+    //   但 cacheReadTokens 很大 ⇒ 它是真实消耗，不能当"没 usage"。
     const hasUsage =
       usage != null &&
       typeof usage.inputTokens === "number" &&
       typeof usage.outputTokens === "number" &&
-      (usage.inputTokens > 0 || usage.outputTokens > 0);
+      (usage.inputTokens > 0 || usage.outputTokens > 0 ||
+       (usage.cacheReadTokens ?? 0) > 0 || (usage.cacheWriteTokens ?? 0) > 0);
 
     const args = ["settle", "--reservation-id", reservationId];
     if (hasUsage) {
+      // ⚠️⚠️ 2026-12-12 修正：**billed input 是三个**互斥**字段之和**。
+      //
+      // DSH 的 TokenUsage 文档原话（dsh-llm/lib/types/types.d.ts:155-157）：
+      //   "Counts are DISJOINT: `inputTokens` is uncached input only;
+      //    cached input is reported separately as `cacheReadTokens`/
+      //    `cacheWriteTokens` (billed input = sum of the three)."
+      //
+      // ⇒ 原来只取 `inputTokens + outputTokens` ⇒ **缓存命中的输入被整段丢掉**。
+      //   实测（小白马 alpha）：一次真实调用的 usage 是
+      //     {inputTokens:58, outputTokens:3, totalTokens:10557, cacheReadTokens:10496}
+      //   而账本只记了 61 ⇒ 偏差比 0.017（少记 ~170 倍）。
+      //
+      //   缓存命中恰恰是**最省钱的**那部分，但它仍然是 provider 侧的计量
+      //   ⇒ 记进预算账（它占着上下文窗口、也占着 provider 配额）。
       args.push("--input-tokens", String(usage.inputTokens ?? 0));
       args.push("--output-tokens", String(usage.outputTokens ?? 0));
+      if (usage.cacheReadTokens) args.push("--cache-tokens", String(usage.cacheReadTokens));
       if (usage.reasoningTokens) args.push("--reasoning-tokens", String(usage.reasoningTokens));
     } else {
       // ⚠️ usage 缺失或全 0（失败尝试）⇒ 按预留上界计入，**不记 0**。
@@ -372,7 +391,8 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
     //   "记录每次实际消耗与预留额度之间的偏差" ⇒ 事后能按模型校准估算系数。
     //   实际消耗 > 预留 ⇒ 这就是"估算偏低"的信号，要能查出来。
     const actual = hasUsage
-      ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+      ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) +
+        (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
       : reserved;
     const deviation = actual - reserved;
     const note = forcedNote ||
@@ -389,6 +409,10 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
         hasUsage, finished, elapsedMs: now() - startedAt, reserved,
         // 偏差：正数 = 实际超过预留（估算偏低）；负数 = 预留过多。
         deviation, deviationRatio: reserved > 0 ? +(actual / reserved).toFixed(3) : null,
+        // 明细：缓存命中的部分单独记（校准估算时要分开看）。
+        cacheRead: usage?.cacheReadTokens ?? 0,
+        cacheWrite: usage?.cacheWriteTokens ?? 0,
+        reportedTotal: usage?.totalTokens ?? null,
       });
       return { out, deviation, actual };
     } catch (err) {

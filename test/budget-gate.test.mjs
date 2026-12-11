@@ -413,6 +413,76 @@ test("预留时把估算明细写进 meta（供事后校准）", async () => {
   assert.equal(typeof meta.est_input, "number");
 });
 
+// ── 5c. 缓存命中的 token 必须计入（2026-12-12 实测发现的漏记） ──
+
+test("缓存命中的 token 计入结算（--cache-tokens）", async () => {
+  // ⚠️ DSH 的 TokenUsage 里 inputTokens/cacheReadTokens/cacheWriteTokens
+  //   是**互斥**的，billed input = 三者之和。
+  //   真实 usage：{inputTokens:58, outputTokens:3, totalTokens:10557,
+  //              cacheReadTokens:10496} ⇒ 只算 input+output 会少记 ~170 倍。
+  const { ctx, listener } = fakeCtx();
+  const exec = fakeExec((args) => {
+    if (args[2] === "reserve") return { ok: true, reservation_id: "r1", reserved: 20316 };
+    return { ok: true, status: "settled", charged: 10557, released: 9759 };
+  });
+  installBudgetGate(ctx, {}, { execFile: exec });
+
+  const stream = listener()(options(), () =>
+    chunkStream([
+      { type: "usage", usage: { inputTokens: 58, outputTokens: 3,
+                               totalTokens: 10557, cacheReadTokens: 10496 } },
+      { type: "finish", reason: { kind: "stop" } },
+    ]));
+  for await (const _ of stream) { /* drain */ }
+
+  const settleCall = exec.calls.find((c) => c.args[2] === "settle");
+  assert.ok(settleCall.args.includes("--cache-tokens"),
+    "缓存命中的 token 必须传给账本");
+  assert.equal(settleCall.args[settleCall.args.indexOf("--cache-tokens") + 1], "10496");
+});
+
+test("全缓存命中的调用**不算** usage 缺失", async () => {
+  // inputTokens/outputTokens 都是 0，但 cacheReadTokens 很大 ⇒ 真实消耗，
+  // 不能当成"usage 缺失按预留上界计"。
+  const { ctx, listener } = fakeCtx();
+  const exec = fakeExec((args) => {
+    if (args[2] === "reserve") return { ok: true, reservation_id: "r1", reserved: 20316 };
+    return { ok: true, status: "settled", charged: 10496 };
+  });
+  installBudgetGate(ctx, {}, { execFile: exec });
+
+  const stream = listener()(options(), () =>
+    chunkStream([
+      { type: "usage", usage: { inputTokens: 0, outputTokens: 0,
+                               totalTokens: 10496, cacheReadTokens: 10496 } },
+      { type: "finish", reason: { kind: "stop" } },
+    ]));
+  for await (const _ of stream) { /* drain */ }
+
+  const settleCall = exec.calls.find((c) => c.args[2] === "settle");
+  assert.ok(!settleCall.args.includes("--usage-missing"),
+    "有缓存命中就不该按 usage 缺失处理");
+  assert.ok(settleCall.args.includes("--cache-tokens"));
+});
+
+test("预留 meta 记 owner_pid/owner_host（供回收陈旧 held）", async () => {
+  const { ctx, listener } = fakeCtx();
+  const exec = fakeExec((args) => {
+    if (args[2] === "reserve") return { ok: true, reservation_id: "r1", reserved: 100 };
+    return { ok: true, status: "settled", charged: 10 };
+  });
+  installBudgetGate(ctx, {}, { execFile: exec });
+
+  const stream = listener()(options(), () =>
+    chunkStream([{ type: "usage", usage: { inputTokens: 10, outputTokens: 1 } }]));
+  for await (const _ of stream) { /* drain */ }
+
+  const reserveCall = exec.calls.find((c) => c.args[2] === "reserve");
+  const meta = JSON.parse(reserveCall.args[reserveCall.args.indexOf("--meta") + 1]);
+  assert.equal(typeof meta.owner_pid, "number", "必须记持有者 pid");
+  assert.ok(meta.owner_host, "必须记持有者主机");
+});
+
 // ── 6. session/title 也要计入 ────────────────────────────────────
 
 test("session-title 调用同样预留并结算", async () => {
