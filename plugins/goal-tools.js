@@ -30,6 +30,22 @@ const stringOutput = {
 
 const DEFAULTS = Object.freeze({
   enabled: true,
+  /**
+   * 只读模式：只暴露查询工具，不暴露任何写工具。
+   *
+   * ## 为什么需要它（2026-12-11 决定）
+   *
+   * 账本的归属定了：**小白马是唯一权威**，处暑的 feishu profile 改成只读。
+   * 只读不能只靠"约定"——处暑这边如果还挂着 goal_propose / goal_revise /
+   * goal_set_status，Agent 就**能**写本机那份副本，
+   * 于是又出现"两个各自写的账本"（这正是 12-11 分叉的原因）。
+   *
+   * ⇒ 只读模式下**根本不注册**写工具（不是注册了再拒绝——
+   *   模型看不见就不会试，也不会浪费一轮）。
+   *
+   * 只保留：goal_search / goal_get。
+   */
+  readOnly: false,
   /** cognitive-investor 仓库根——python -m ci.v3.goal_cli 需要在这里跑。 */
   repoRoot: "/root/project/workspace/cognitive-investor",
   /** python 解释器。 */
@@ -723,19 +739,27 @@ export function installGoalTools(ctx, config = {}) {
     console.log("[goal-tools] already installed — skipped (idempotent)");
     return () => {};
   }
+  // ⚠️ 只读模式：只注册查询工具（见 DEFAULTS.readOnly 的说明）。
+  const readOnly = cfg.readOnly === true;
   const disposers = [
     tools.register(searchDef),
     tools.register(getDef),
-    tools.register(proposeDef),
-    tools.register(reviseDef),
-    tools.register(setStatusDef),
-    tools.register(reparentDef),
-    tools.register(mergeDef),
   ];
+  if (!readOnly) {
+    disposers.push(
+      tools.register(proposeDef),
+      tools.register(reviseDef),
+      tools.register(setStatusDef),
+      tools.register(reparentDef),
+      tools.register(mergeDef),
+    );
+  }
   ctx[INSTALLED].add("goal_search");
   console.log(
-    "[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, " +
-    "goal_set_status, goal_reparent, goal_merge",
+    readOnly
+      ? "[goal-tools] registered goal_search, goal_get (readOnly — 写工具未注册)"
+      : "[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, " +
+        "goal_set_status, goal_reparent, goal_merge",
   );
   return () => {
     for (const d of disposers) if (typeof d === "function") d();

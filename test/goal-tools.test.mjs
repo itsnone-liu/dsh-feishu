@@ -9,6 +9,9 @@
  *   - mock 掉 execFile 验证传给 CLI 的参数正确
  */
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   installGoalTools,
   GOAL_TOOL_DEFAULTS,
@@ -55,6 +58,18 @@ function fakeCtx() {
 }
 
 /** 假的 execFile：记录调用，返回可控 JSON。 */
+/**
+ * 一个**临时**目标库路径。
+ *
+ * 2026-12-11 起写操作必须显式指定 CI_GOALS_DB（否则拒绝执行），
+ * 而插件只有在配了 goalsDb 时才会设这个环境变量。
+ * ⇒ 凡是会走到 CLI 写路径的测试，都必须给一个临时库，
+ *   否则要么被写守卫拦下，要么污染真实目标库。
+ */
+function tmpGoalsDb() {
+  return join(mkdtempSync(join(tmpdir(), "goal-tools-test-")), "goals.db");
+}
+
 function mockExecFileBehavior(fn) {
   // 我们在模块导入**之前**没法 mock execFile（它是静态 import）。
   // 所以 mock 测试通过直接调 execute 并手动构造 runCli 的结果来验证。
@@ -210,6 +225,9 @@ test("CLI 以非零码失败时，错误原因取自 stdout 的 ok:false.error�
   installGoalTools(ctx, {
     repoRoot: REAL_REPO,
     dshV3Root: process.env.DSH_V3_ROOT ?? "/root/.dsh-v3",
+    // ⚠️ 必须给临时库：写操作没有显式 CI_GOALS_DB 会被拒
+    //    （防止手工验证污染真实目标库），走不到"引用不存在"那条路径。
+    goalsDb: tmpGoalsDb(),
   });
   await assert.rejects(
     () => registered.get("goal_propose").execute({
@@ -226,7 +244,7 @@ test("CLI 以非零码失败时，错误原因取自 stdout 的 ok:false.error�
 
 test("CLI 失败时错误信息不含命令行回显（避免噪声淹没原因）", async () => {
   const { ctx, registered } = fakeCtx();
-  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  installGoalTools(ctx, { repoRoot: REAL_REPO, goalsDb: tmpGoalsDb() });
   await assert.rejects(
     () => registered.get("goal_propose").execute({
       title: "回归测试用目标",
@@ -377,6 +395,35 @@ test("goal_revise 的说明里必须写明 cognition_refs 是替换不是追加"
   const desc = `${def.description} ${def.parameters.properties.cognition_refs.description}`;
   assert.match(desc, /替换/, "必须说明是替换");
   assert.ok(!/会合并进已有引用/.test(desc), "不能再说会合并");
+});
+
+// ── 只读模式（2026-12-11 账本归属决定）────────────────────────
+//
+// 小白马是唯一权威账本，处暑的 feishu profile 改成只读。
+// 只读不能只靠"约定"——如果这边还挂着写工具，Agent 就能写本机那份副本，
+// 于是又出现"两个各自写的账本"（这正是 12-11 分叉的原因）。
+//
+// ⇒ 只读模式下**根本不注册**写工具：模型看不见就不会试。
+
+test("readOnly=true 时只注册查询工具，不注册任何写工具", () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO, readOnly: true });
+  const names = [...registered.keys()].sort();
+  assert.deepEqual(names, ["goal_get", "goal_search"], "只读模式下只有两个查询工具");
+  for (const writeTool of ["goal_propose", "goal_revise", "goal_set_status",
+                            "goal_reparent", "goal_merge"]) {
+    assert.equal(registered.has(writeTool), false, `${writeTool} 不该被注册`);
+  }
+});
+
+test("readOnly=false（默认）时注册全部七个工具", () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  assert.equal(registered.size, 7);
+  for (const t of ["goal_search", "goal_get", "goal_propose", "goal_revise",
+                   "goal_set_status", "goal_reparent", "goal_merge"]) {
+    assert.ok(registered.has(t), `${t} 必须被注册`);
+  }
 });
 
 // ── 默认值 ─────────────────────────────────────────────────────────
