@@ -335,12 +335,25 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
 
 class BudgetGate extends Service {
   constructor(ctx, config = {}) {
+    // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
     super(ctx, "budgetGate");
     const cfg = { ...BUDGET_GATE_DEFAULTS, ...(config ?? {}) };
-    ctx.logger?.info?.(
-      `[budget-gate] loaded (repoRoot=${cfg.repoRoot} db=${cfg.budgetDb || "(default)"})`);
+    // ⚠️ 用 console.log 而不是 ctx.logger——ci-bridge.log 收的是 stdout，
+    //    ctx.logger 的内容落在别处，排查时"插件到底加载了没有"看不到。
+    //    （2026-12-12 小白马部署时踩到：插件 import 成功但日志里没痕迹，
+    //    一度以为是配置写错。）
+    console.log(
+      `[budget-gate] plugin loaded (repoRoot=${cfg.repoRoot} db=${cfg.budgetDb || "(default)"})`);
     if (!cfg.enabled) return;
-    this._handle = installBudgetGate(ctx, cfg);
+    try {
+      this._handle = installBudgetGate(ctx, cfg);
+      console.log("[budget-gate] llm/stream interceptor installed");
+    } catch (error) {
+      // 装载失败必须**看得见**——否则预算网关"没生效"是静默的，
+      // 而用户会以为额度在管着。
+      console.log(`[budget-gate] install failed: ${error?.message ?? error}`);
+      throw error;
+    }
   }
 }
 
