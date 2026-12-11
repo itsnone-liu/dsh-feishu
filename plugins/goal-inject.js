@@ -80,17 +80,35 @@ const DEFAULTS = Object.freeze({
   /** 调 CLI 的超时（ms）。 */
   timeoutMs: 30_000,
   /**
-   * 没有 active 目标时是否也注入。
+   * 没有 active 目标时是否也注入**动态目标分支**。
    *
-   * 默认 false："今天没有值得推进的目标"这句话本身不该占上下文。
-   * 模型可以用 goal_search 查。
+   * ⚠️ 2026-12-11 审阅修正：这个开关**不再控制根目标**。
+   *
+   * 原来 `injectEmpty=false` + 没有 active 目标 ⇒ 整个注入块都不给，
+   * 于是**根目标也跟着消失了**——而"所有旧目标结束之后"恰恰是
+   * Agent 最需要根据根目标重新思考方向的时候。
+   *
+   * ⇒ 现在：根目标**始终注入**（用户设定的权威状态），
+   *   这个开关只管"没有 active 目标时要不要额外给一句分支说明"。
+   *   默认 true——那句"当前无激活目标，这恰恰是重新思考方向的时候"
+   *   是有用的提示，而不是噪声。
    */
-  injectEmpty: false,
+  injectEmpty: true,
   /**
    * 是否在目标集合变化时退出旧注入。
    *
-   * 同 a1-workset 的判据：新旧目标 id 有交集 ⇒ 仍相关，不退；
-   * 无交集 ⇒ 退出旧注入。新结果为空 ⇒ 绝不退。
+   * ⚠️ 2026-12-11 审阅修正：判据从"新旧 id 有没有交集"改成
+   * **"目标库的权威版本号变没变"**（state_version）。
+   *
+   * 原因：目标与记忆不同。记忆是"召回相关的旧经历"，新旧有交集是合理的；
+   * 目标是"当前应该推进什么"，**库是唯一权威**。
+   * 交集判据会漏掉这种情况：
+   *   第一次注入：A(active) + B(active)
+   *   Alpha 放弃 A → A(retired) + B(active)
+   *   新旧有交集（B）⇒ 旧注入不退 ⇒ 模型上下文里 A 还写着 active。
+   * 那就是**错的**状态。
+   *
+   * ⇒ 状态一变就整体替换分支部分（保留根目标与会话日志）。
    */
   worksetExit: true,
   /** 一次最多替换多少条旧注入。 */
@@ -170,18 +188,35 @@ function extractGoalIds(text) {
 // ── 目标专用 workset exit ──────────────────────────────────────────
 // 同 a1-workset.js 的机制，但使用 GOAL_SOURCE_KIND 和目标 id（gl_xxx 格式）。
 
-/** 把目标 id 集合编码进 source.summary（格式：`goal:<id1>,<id2>`）。 */
-function encodeGoalIds(ids) {
-  return `goal:${[...ids].join(",")}`;
+/**
+ * 把目标 id 集合与权威版本号编码进 source.summary。
+ *
+ * 格式：`goal:<id1>,<id2>|v:<state_version>`
+ *
+ * ⚠️ 2026-12-11 审阅修正：版本号也要存进去——
+ * 替换判据从"新旧 id 有没有交集"改成"目标库的权威版本变没变"。
+ * 只存 id 集合的话，退出时无从知道旧批次对应的是哪个版本。
+ */
+function encodeGoalIds(ids, stateVersion = "") {
+  const base = `goal:${[...ids].join(",")}`;
+  return stateVersion ? `${base}|v:${stateVersion}` : base;
 }
 
 /** 从 source.summary 解出目标 id 集合；不是我们的格式 ⇒ 空集。 */
 function decodeGoalIds(summary) {
   const text = String(summary ?? "");
   if (!text.startsWith("goal:")) return new Set();
-  const body = text.slice(5);
+  // 去掉 "|v:<version>" 后缀
+  const body = text.slice(5).split("|v:")[0];
   if (!body) return new Set();
   return new Set(body.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
+/** 从 source.summary 解出权威版本号；没有 ⇒ 空串。 */
+function decodeStateVersion(summary) {
+  const text = String(summary ?? "");
+  const m = text.match(/\|v:([^|]*)$/);
+  return m ? m[1] : "";
 }
 
 /** 取单个事件（兼容两版）。 */
@@ -331,13 +366,29 @@ function retireGoalGroups(session, groups, options = {}) {
 /**
  * 旧目标注入是否已经失去相关性。
  *
+ * @param {boolean} [opts.force] 强制替换（目标库权威版本变了）。
+ *   目标的时效性很强：同一个目标从 active 变 retired，
+ *   上下文里还写着 active 就是**错的**。
+ *   ⇒ force 时不看 id 交集，直接判定该换。
+ *
  * @returns {{stale:boolean, reason:string, groups?:Array, kept?:number}}
  */
-function assessGoalWorkset(session, { currentIds = [] } = {}) {
+function assessGoalWorkset(session, { currentIds = [], force = false } = {}) {
   const groups = collectGoalInjectionGroups(session);
   if (!groups.length) {
     return { stale: false, reason: "no_injections" };
   }
+
+  // ⚠️ 权威状态源：目标库版本变了 ⇒ 全部旧批次都要换。
+  if (force) {
+    return {
+      stale: true,
+      reason: "goal_store_version_changed",
+      groups,
+      kept: 0,
+    };
+  }
+
   const cur = new Set(currentIds);
 
   // 同 a1-workset 的按批判断：
@@ -363,11 +414,13 @@ function assessGoalWorkset(session, { currentIds = [] } = {}) {
 }
 
 /**
- * 目标集合变化时退出旧注入。
+ * 目标状态变化时替换旧注入。
+ *
+ * `force: true` ⇒ 目标库权威版本变了，直接整体替换（不看 id 交集）。
  */
 function exitStaleGoalWorkset(session, options = {}) {
-  const { currentIds = [], maxReplacements = 20, onWarn = () => {} } = options;
-  const assess = assessGoalWorkset(session, { currentIds });
+  const { currentIds = [], maxReplacements = 20, force = false, onWarn = () => {} } = options;
+  const assess = assessGoalWorkset(session, { currentIds, force });
   if (!assess.stale) {
     return { retired: 0, charsRemoved: 0, boundary: false, reason: assess.reason };
   }
@@ -428,46 +481,75 @@ export async function composeGoalInjection({
     return null;
   }
 
-  let text = String(injectionResult.text ?? "").trim();
-  const goalIds = extractGoalIds(text);
+  // ⚠️ 根目标与动态分支分开（2026-12-11 审阅修正）。
+  //
+  // CLI 现在分开返回 root_text / branch_text / state_version：
+  //   root_text   —— 用户设定的权威状态，**永远可见**
+  //   branch_text —— 会变的部分（提出/退役/切换）
+  //   state_version —— 目标库的权威版本号；变了就说明该换分支了
+  //
+  // 分开管理才能做到：
+  //   · 没有 active 目标时，根目标**仍然**注入（这是最需要它的时刻）
+  //   · 目标状态一变就整体替换分支，而不会连带把根目标替换掉
+  const rootText = String(injectionResult.root_text ?? "").trim();
+  const branchText = String(injectionResult.branch_text ?? "").trim();
+  const stateVersion = String(injectionResult.state_version ?? "").trim();
 
-  // injectEmpty=false 且没有 active 目标 ⇒ 不注入
-  if (!cfg.injectEmpty && goalIds.length === 0) return null;
+  // ⚠️ 兼容性兜底：旧版 CLI 只返回 text（没有分开）。
+  //    那时无法区分根目标与分支，只能整体处理。
+  const legacy = !rootText && !branchText;
+  let text = legacy
+    ? String(injectionResult.text ?? "").trim()
+    : `${rootText}\n\n${branchText}`.trim();
+
+  const goalIds = extractGoalIds(legacy ? text : branchText);
+
+  // injectEmpty=false 且没有 active 目标 ⇒ 只给根目标，不给分支说明。
+  if (!cfg.injectEmpty && goalIds.length === 0 && !rootText) return null;
 
   // 字符截断保护（根目标在 CLI 侧优先保证，这里只做上限保护）
   if (text.length > cfg.maxChars) {
     text = text.slice(0, cfg.maxChars) + "\n\n[...目标注入块截断：超出 maxChars 上限]";
   }
 
-  // ⚠️ 任务切换时旧目标退出（必须在注入新目标之前）。
-  // 判据：新旧目标 id 有无交集。
   const hit = cache.get(session);
-  if (hit && goalIds.length > 0 && typeof onTaskBoundary === "function") {
+
+  // ⚠️ 权威状态源：目标库版本变了就整体替换旧分支。
+  //
+  // 判据是 state_version，不是"新旧 id 有没有交集"——
+  // 交集判据会漏掉"目标从 active 变 retired 但 id 还在集合里"的情况，
+  // 那会让模型上下文里留着过期的 active 状态（那是错的）。
+  const versionChanged = hit && stateVersion && hit.stateVersion !== stateVersion;
+  const needsReplace = versionChanged && cfg.worksetExit && typeof onTaskBoundary === "function";
+
+  if (needsReplace) {
     try {
-      const exit = onTaskBoundary({ session, currentIds: goalIds });
+      const exit = onTaskBoundary({ session, currentIds: goalIds, force: true });
       if (exit?.boundary) {
         console.log(
-          `[goal-inject] 旧目标退出 retired=${exit.retired} ` +
+          `[goal-inject] 目标分支替换 retired=${exit.retired} ` +
           `charsRemoved=${exit.charsRemoved} reason=${exit.reason}`,
         );
       }
     } catch (error) {
-      // 工作集退出是优化，不是正确性要求——失败不许影响注入。
-      console.log(`[goal-inject] 目标退出失败: ${error?.message ?? error}`);
+      // 替换是优化，不是正确性要求——失败不许影响注入。
+      console.log(`[goal-inject] 目标替换失败: ${error?.message ?? error}`);
     }
   }
 
   // ⚠️ 去重：decision.messages 会落盘成持久的 user/message，
   // 同一组目标重复注入会堆积。指纹是注入文本的 hash。
-  const fp = fingerprint(text);
+  // ⚠️ 版本号也参与指纹——版本变了但文本恰好相同（不太可能）时仍要替换。
+  const fp = fingerprint(`${stateVersion}|${text}`);
   if (hit && hit.fingerprint === fp) return null;
 
   // 更新缓存
-  cache.set(session, { fingerprint: fp, goalIds, text });
+  cache.set(session, { fingerprint: fp, goalIds, text, stateVersion });
 
   console.log(
     `[goal-inject] inject goals=${goalIds.length} chars=${text.length} ` +
-    `used_tokens=${injectionResult.used_tokens ?? "?"}`,
+    `used_tokens=${injectionResult.used_tokens ?? "?"} ` +
+    `version=${stateVersion || "?"}${versionChanged ? " (changed)" : ""}`,
   );
 
   return createUserMessage({
@@ -476,8 +558,8 @@ export async function composeGoalInjection({
       kind: GOAL_SOURCE_KIND,
       form: "notice",
       // summary 是持久日志字段，不发给模型（provider 只拿 role+content）。
-      // 这里装目标 id 列表，是"旧目标集合是否仍然相关"的判据来源。
-      summary: encodeGoalIds(goalIds),
+      // 这里装目标 id 列表 + 权威版本号——退出与替换都靠它判断。
+      summary: encodeGoalIds(goalIds, stateVersion),
     },
   });
 }
@@ -526,6 +608,8 @@ export class GoalInject extends Service {
       onTaskBoundary: cfg.worksetExit
         ? (args) => exitStaleGoalWorkset(args.session, {
           currentIds: args.currentIds,
+          // ⚠️ force：目标库权威版本变了 ⇒ 整体替换，不看 id 交集。
+          force: args.force === true,
           maxReplacements: cfg.worksetMaxReplacements,
           onWarn: (m) => ctx.logger?.warn?.(m),
         })

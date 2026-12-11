@@ -66,12 +66,13 @@ const REAL_REPO = "/root/project/workspace/cognitive-investor";
 
 // ── 注册契约 ──────────────────────────────────────────────────────
 
-test("注册五个工具，名字符合 OpenAI 兼容端点的函数名规范", () => {
+test("注册七个工具，名字符合 OpenAI 兼容端点的函数名规范", () => {
   const { ctx, registered } = fakeCtx();
   installGoalTools(ctx, { repoRoot: REAL_REPO });
   assert.deepEqual(
     [...registered.keys()].sort(),
-    ["goal_get", "goal_propose", "goal_revise", "goal_search", "goal_set_status"],
+    ["goal_get", "goal_merge", "goal_propose", "goal_reparent", "goal_revise",
+      "goal_search", "goal_set_status"],
   );
   for (const name of registered.keys()) {
     assert.match(name, /^[a-z][a-z0-9_]*$/, `${name} 不符合函数名规范`);
@@ -108,11 +109,11 @@ test("tools 服务不可用时不抛异常，只警告", () => {
 test("重复安装不抛 already registered（同一 ctx 装两次）", () => {
   const { ctx, registered } = fakeCtx();
   installGoalTools(ctx, { repoRoot: REAL_REPO });
-  assert.equal(registered.size, 5);
+  assert.equal(registered.size, 7);
   // 第二次安装：应直接返回空 disposer，不抛异常
   const r = installGoalTools(ctx, { repoRoot: REAL_REPO });
   assert.ok(typeof r === "function" || r === null);
-  assert.equal(registered.size, 5, "不应新增注册");
+  assert.equal(registered.size, 7, "不应新增注册");
 });
 
 // ── 参数校验 ──────────────────────────────────────────────────────
@@ -142,7 +143,7 @@ test("goal_propose: 缺少必填字段抛错", async () => {
   await assert.rejects(() => exec({
     title: "x", desired_state: "x", why_contributes: "x",
     cognition_refs: "", falsifier_or_retire: "x",
-  }), /cognition_refs 不能为空/);
+  }), /需要给出依据/);
 });
 
 test("goal_revise: 至少给一个要改的字段", async () => {
@@ -266,7 +267,7 @@ function fakeServiceCtx(registered, onInject) {
   };
 }
 
-test("可以独立挂载：GoalTools 用 ctx.inject 注册五个工具", () => {
+test("可以独立挂载：GoalTools 用 ctx.inject 注册七个工具", () => {
   const registered = new Map();
   let injected = null;
   const ctx = fakeServiceCtx(registered, (deps) => { injected = deps; });
@@ -275,7 +276,8 @@ test("可以独立挂载：GoalTools 用 ctx.inject 注册五个工具", () => {
   assert.deepEqual(injected, ["tools"], "必须用 ctx.inject（不能直接取 ctx.tools）");
   assert.deepEqual(
     [...registered.keys()].sort(),
-    ["goal_get", "goal_propose", "goal_revise", "goal_search", "goal_set_status"],
+    ["goal_get", "goal_merge", "goal_propose", "goal_reparent", "goal_revise",
+      "goal_search", "goal_set_status"],
   );
 });
 
@@ -286,6 +288,95 @@ test("独立挂载时 enabled:false 不注册任何东西", () => {
   new GoalTools(ctx, { enabled: false });
   assert.equal(called, false);
   assert.equal(registered.size, 0);
+});
+
+// ── 目标结构重组（reparent / merge）────────────────────────────
+
+test("goal_reparent: 改父目标，参数校验通过", async () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  const def = registered.get("goal_reparent");
+  assert.ok(def, "goal_reparent 必须被注册");
+  // 参数缺失要抛错（不是静默通过）
+  await assert.rejects(
+    () => def.execute({ goal_id: "gl_abc" }),
+    /parent_ids 不能省略/,
+    "省略 parent_ids 必须报错（空字符串才是清空）",
+  );
+  await assert.rejects(
+    () => def.execute({ goal_id: "not_a_goal_id", parent_ids: "gl_x" }),
+    /格式不对/,
+  );
+});
+
+test("goal_merge: 合并需要 ids 与 into", async () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  const def = registered.get("goal_merge");
+  assert.ok(def, "goal_merge 必须被注册");
+  await assert.rejects(() => def.execute({ into: "gl_abc" }), /ids 不能为空/);
+  await assert.rejects(() => def.execute({ ids: "gl_a" }), /into 不能为空/);
+  await assert.rejects(
+    () => def.execute({ ids: "gl_a", into: "bad_id" }),
+    /格式不对/,
+  );
+});
+
+// ── 依据的两种形态（2026-12-11 审阅修正）────────────────────────
+
+test("goal_propose: 有 evidence_note 时不需要 cognition_refs", async () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  const def = registered.get("goal_propose");
+  // 参数校验阶段就该通过（不再强制 cognition_refs）
+  let threw = null;
+  try {
+    await def.execute({
+      title: "探索性方向",
+      desired_state: "x",
+      why_contributes: "y",
+      evidence_basis: "hypothesis",
+      evidence_note: "假设资金行为在特定条件下反转",
+      falsifier_or_retire: "z",
+    }, {});
+  } catch (error) {
+    threw = error;
+  }
+  // 可能因为 CLI 失败抛错，但**不能**是"必须有认知引用"那一类
+  if (threw) {
+    assert.ok(
+      !/cognition_refs 不能为空/.test(String(threw.message)),
+      "不应该再强制要求 cognition_refs",
+    );
+    assert.ok(
+      !/需要给出依据/.test(String(threw.message)),
+      "给了 evidence_note 就不该再报'需要给出依据'",
+    );
+  }
+});
+
+test("goal_propose: 两种依据都没给 ⇒ 报'需要给出依据'", async () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  const def = registered.get("goal_propose");
+  await assert.rejects(
+    () => def.execute({
+      title: "无依据",
+      desired_state: "x",
+      why_contributes: "y",
+      falsifier_or_retire: "z",
+    }, {}),
+    /需要给出依据/,
+  );
+});
+
+test("goal_revise 的说明里必须写明 cognition_refs 是替换不是追加", () => {
+  const { ctx, registered } = fakeCtx();
+  installGoalTools(ctx, { repoRoot: REAL_REPO });
+  const def = registered.get("goal_revise");
+  const desc = `${def.description} ${def.parameters.properties.cognition_refs.description}`;
+  assert.match(desc, /替换/, "必须说明是替换");
+  assert.ok(!/会合并进已有引用/.test(desc), "不能再说会合并");
 });
 
 // ── 默认值 ─────────────────────────────────────────────────────────

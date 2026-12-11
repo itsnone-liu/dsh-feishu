@@ -64,8 +64,12 @@ const GET_DESCRIPTION = [
 
 const PROPOSE_DESCRIPTION = [
   "提出一个新目标。目标是你自己提出并维护的长期方向，不是用户布置的任务清单。",
-  "cognition_refs 是硬要求：目标必须建立在真实的认知上，引用不存在的认知会被拒。",
-  "falsifier_or_retire 也很重要：想清楚什么情况下这个方向不值得继续，",
+  "目标必须建立在某种依据上。依据可以是：",
+  "  · cognition_refs —— 已有认知的 id（引用不存在的认知会被拒）；",
+  "  · evidence_note  —— 自然语言说明依据（可以来自模型自身知识、外部信息，",
+  "                        或一个尚未验证的假设）。",
+  "两种形式至少给一种。程序只检查你有没有说明依据，不替你判断值不值得做。",
+  "falsifier_or_retire 很重要：想清楚什么情况下这个方向不值得继续，",
   "否则你会无限期耗在一条死胡同上。",
   "activate 设为 true 则直接进入 active 状态，否则保持 proposed 待你自己后续激活。",
   "目标的价值由你自己判断——续跑成本低不等于方向值得做。",
@@ -75,7 +79,23 @@ const REVISE_DESCRIPTION = [
   "修订已有目标。你可以在推进过程中更新标题、期望状态、为什么值得做、",
   "退役条件、不确定性、依赖、审查条件等任何字段。",
   "至少要给一个要改的字段。修订不会自动改变目标状态——那要用 goal_set_status。",
+  "⚠️ cognition_refs 是**替换**不是追加：给了就整体替换原有引用。",
+  "清空引用时必须同时给 evidence_note，否则目标会变成没有依据的目标而被拒。",
   "每次修订会生成一条事件记录，保留完整的变更历史。",
+].join("");
+
+const REPARENT_DESCRIPTION = [
+  "改变一个目标的父目标集合——重组目标之间的层次关系。",
+  "用于发现某个目标其实属于另一个方向，或者某个方向该拆成上下两层时。",
+  "parent_ids 传逗号分隔的目标 id；传空字符串表示清空父目标（变成顶层目标）。",
+  "不能造成环路；每个父目标必须存在。原始会话日志保持完整。",
+].join("");
+
+const MERGE_DESCRIPTION = [
+  "把若干目标合并进另一个目标：源目标标记为 retired，记录保留（不删）。",
+  "用于发现几个方向其实是同一件事，不该各自占一个位置时。",
+  "合并前请先看清楚——这是不可逆的结构变更（目标退役后不能复活，",
+  "要恢复得新建目标并注明替代关系）。",
 ].join("");
 
 const SET_STATUS_DESCRIPTION = [
@@ -380,7 +400,15 @@ export function installGoalTools(ctx, config = {}) {
         },
         cognition_refs: {
           type: "string",
-          description: "支撑这个目标的认知 id（逗号分隔）。引用不存在的认知会被拒。",
+          description: "可选：支撑这个目标的认知 id（逗号分隔）。引用不存在的认知会被拒。",
+        },
+        evidence_basis: {
+          type: "string",
+          description: "可选：依据类型。cognition（已有认知）/ model_knowledge（模型自身知识）/ external_info（外部信息）/ hypothesis（待验证的假设）。",
+        },
+        evidence_note: {
+          type: "string",
+          description: "可选：依据的自然语言说明。不引用认知 id 时必须给这个（说明这个方向从哪里来、为什么值得试）。",
         },
         falsifier_or_retire: {
           type: "string",
@@ -407,7 +435,7 @@ export function installGoalTools(ctx, config = {}) {
           description: "是否直接激活（默认 false，保持 proposed）。",
         },
       },
-      required: ["title", "desired_state", "why_contributes", "cognition_refs", "falsifier_or_retire"],
+      required: ["title", "desired_state", "why_contributes", "falsifier_or_retire"],
       additionalProperties: false,
     },
     output: stringOutput,
@@ -416,12 +444,20 @@ export function installGoalTools(ctx, config = {}) {
       const desiredState = String(args.desired_state ?? "").trim();
       const whyContributes = String(args.why_contributes ?? "").trim();
       const cognitionRefs = String(args.cognition_refs ?? "").trim();
+      const evidenceNote = String(args.evidence_note ?? "").trim();
       const falsifierOrRetire = String(args.falsifier_or_retire ?? "").trim();
 
       if (!title) throw new Error("goal_propose: title 不能为空");
       if (!desiredState) throw new Error("goal_propose: desired_state 不能为空");
       if (!whyContributes) throw new Error("goal_propose: why_contributes 不能为空");
-      if (!cognitionRefs) throw new Error("goal_propose: cognition_refs 不能为空（必须有至少一条认知引用）");
+      // ⚠️ 2026-12-11 审阅修正：依据有两种形态，不强制用已有认知。
+      //    给了 id 就必须验真（引用不存在的会被拒）；没给 id 就必须说明依据。
+      if (!cognitionRefs && !evidenceNote) {
+        throw new Error(
+          "goal_propose: 需要给出依据——要么 cognition_refs（已有认知 id），" +
+          "要么 evidence_note（说明这个方向从哪里来、为什么值得试）",
+        );
+      }
       if (!falsifierOrRetire) throw new Error("goal_propose: falsifier_or_retire 不能为空");
 
       const cliArgs = [
@@ -429,9 +465,11 @@ export function installGoalTools(ctx, config = {}) {
         "--title", title,
         "--desired-state", desiredState,
         "--why-contributes", whyContributes,
-        "--cognition-refs", cognitionRefs,
         "--falsifier-or-retire", falsifierOrRetire,
       ];
+      if (cognitionRefs) cliArgs.push("--cognition-refs", cognitionRefs);
+      if (args.evidence_basis) cliArgs.push("--evidence-basis", String(args.evidence_basis));
+      if (evidenceNote) cliArgs.push("--evidence-note", evidenceNote);
       if (args.parent_ids) cliArgs.push("--parent-ids", String(args.parent_ids));
       if (args.uncertainty) cliArgs.push("--uncertainty", String(args.uncertainty));
       if (args.dependencies) cliArgs.push("--dependencies", String(args.dependencies));
@@ -471,7 +509,7 @@ export function installGoalTools(ctx, config = {}) {
         },
         cognition_refs: {
           type: "string",
-          description: "可选：要追加的认知 id（逗号分隔）。会合并进已有引用。",
+          description: "可选：新的认知 id（逗号分隔）。⚠️ 这是**替换**不是追加——给了就整体替换原有引用。想追加就把旧的一并写上。清空时必须同时给 evidence_note。",
         },
         falsifier_or_retire: {
           type: "string",
@@ -488,6 +526,14 @@ export function installGoalTools(ctx, config = {}) {
         review_condition: {
           type: "string",
           description: "可选：更新审查触发条件。",
+        },
+        evidence_basis: {
+          type: "string",
+          description: "可选：依据类型。cognition / model_knowledge / external_info / hypothesis。",
+        },
+        evidence_note: {
+          type: "string",
+          description: "可选：依据的自然语言说明。清空 cognition_refs 时必须给这个。",
         },
         reason: {
           type: "string",
@@ -507,6 +553,7 @@ export function installGoalTools(ctx, config = {}) {
       const fields = [
         "title", "desired_state", "why_contributes", "cognition_refs",
         "falsifier_or_retire", "uncertainty", "dependencies", "review_condition",
+        "evidence_basis", "evidence_note",
       ];
       let atLeastOne = false;
       for (const f of fields) {
@@ -576,6 +623,95 @@ export function installGoalTools(ctx, config = {}) {
     },
   };
 
+  // ── 6. goal_reparent ──────────────────────────────────────────────
+
+  const reparentDef = {
+    name: "goal_reparent",
+    description: REPARENT_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: {
+          type: "string",
+          description: "要改父目标的目标 id。",
+        },
+        parent_ids: {
+          type: "string",
+          description: "新的父目标 id（逗号分隔）。传空字符串表示清空父目标（变成顶层目标）。",
+        },
+        reason: {
+          type: "string",
+          description: "可选：重组原因（会记录在事件流里）。",
+        },
+      },
+      required: ["goal_id", "parent_ids"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      if (!goalId) throw new Error("goal_reparent: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_reparent: goal_id 格式不对，应以 gl_ 开头");
+      // ⚠️ parent_ids 允许为空字符串（= 清空父目标），所以不能用"空则报错"来判断。
+      if (args.parent_ids === undefined || args.parent_ids === null) {
+        throw new Error("goal_reparent: parent_ids 不能省略（传空字符串表示清空父目标）");
+      }
+
+      const cliArgs = ["reparent", "--id", goalId, "--parent-ids", String(args.parent_ids)];
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_reparent: ${out.error}`);
+      console.log(`[goal-tools] reparent ${goalId} → parents=[${out.goal?.parent_ids ?? []}]`);
+      return truncateResult(out, cfg.maxChars);
+    },
+  };
+
+  // ── 7. goal_merge ─────────────────────────────────────────────────
+
+  const mergeDef = {
+    name: "goal_merge",
+    description: MERGE_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "string",
+          description: "要被合并的目标 id（逗号分隔）。它们会被标记为 retired，记录保留。",
+        },
+        into: {
+          type: "string",
+          description: "合并到的目标 id。",
+        },
+        reason: {
+          type: "string",
+          description: "可选：合并原因（会记录在事件流里）。",
+        },
+      },
+      required: ["ids", "into"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const ids = String(args.ids ?? "").trim();
+      const into = String(args.into ?? "").trim();
+      if (!ids) throw new Error("goal_merge: ids 不能为空");
+      if (!into) throw new Error("goal_merge: into 不能为空");
+      if (!into.startsWith("gl_")) throw new Error("goal_merge: into 格式不对，应以 gl_ 开头");
+      for (const one of ids.split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!one.startsWith("gl_")) throw new Error(`goal_merge: 目标 id 格式不对：${one}`);
+      }
+
+      const cliArgs = ["merge", "--ids", ids, "--into", into];
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_merge: ${out.error}`);
+      console.log(`[goal-tools] merge ${ids} → ${into}`);
+      return truncateResult(out, cfg.maxChars);
+    },
+  };
+
   // ── 幂等注册 ─────────────────────────────────────────────────────
 
   // 幂等：同一个 ctx 上不重复注册（DSH 的 inject 回调会按 agent/scope 执行多次）。
@@ -593,9 +729,14 @@ export function installGoalTools(ctx, config = {}) {
     tools.register(proposeDef),
     tools.register(reviseDef),
     tools.register(setStatusDef),
+    tools.register(reparentDef),
+    tools.register(mergeDef),
   ];
   ctx[INSTALLED].add("goal_search");
-  console.log("[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, goal_set_status");
+  console.log(
+    "[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, " +
+    "goal_set_status, goal_reparent, goal_merge",
+  );
   return () => {
     for (const d of disposers) if (typeof d === "function") d();
   };

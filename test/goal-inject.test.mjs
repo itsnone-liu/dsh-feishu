@@ -139,7 +139,10 @@ test("DEFAULTS 必须包含所有必要键", () => {
   assert.ok(DEFAULTS.maxGoals > 0);
   assert.ok(DEFAULTS.maxChars > 0);
   assert.ok(DEFAULTS.timeoutMs > 0);
-  assert.equal(DEFAULTS.injectEmpty, false, "injectEmpty 默认 false——没有目标时不占上下文");
+  // 2026-12-11 审阅修正：injectEmpty 现在**不再控制根目标**。
+  // 没有 active 目标时根目标仍要注入（那恰恰是最需要它的时刻），
+  // 这个开关只管要不要额外给一句分支说明 ⇒ 默认 true。
+  assert.equal(DEFAULTS.injectEmpty, true, "injectEmpty 默认 true——没有目标时也要告诉模型可以重新思考方向");
   assert.equal(DEFAULTS.worksetExit, true, "worksetExit 默认 true——任务切换时旧目标退出");
 });
 
@@ -267,11 +270,17 @@ test("composeGoalInjection：没有用户输入时不注入", async () => {
   assert.equal(msg, null, "没有用户输入时不注入");
 });
 
-test("composeGoalInjection：无激活目标 + injectEmpty=false ⇒ 不注入", async () => {
+test("composeGoalInjection：无激活目标 + injectEmpty=false ⇒ 仍注入根目标", async () => {
   const s = makeSession("ci3", { userMessages: ["有什么目标"] });
   const cache = new FakeCache();
   const cli = fakeCli({
-    injection: { ok: true, text: "", used_tokens: 0 },
+    injection: {
+      ok: true,
+      root_text: "## 根目标：improve_long_term_net_return",
+      branch_text: "## 当前目标分支\n- （当前无激活目标）",
+      state_version: "ge_x:1",
+      used_tokens: 0,
+    },
   });
 
   const msg = await composeGoalInjection({
@@ -279,7 +288,10 @@ test("composeGoalInjection：无激活目标 + injectEmpty=false ⇒ 不注入",
     config: { injectEmpty: false },
   });
 
-  assert.equal(msg, null, "没有目标且 injectEmpty=false 时不注入");
+  // ⚠️ 2026-12-11 审阅修正的核心：没有 active 目标时，
+  // **根目标仍然注入**——这是"所有旧目标结束之后"最需要根目标的时刻。
+  assert.ok(msg, "没有 active 目标时根目标仍然要注入");
+  assert.match(textOf(msg), /根目标：improve_long_term_net_return/);
 });
 
 test("composeGoalInjection：无激活目标 + injectEmpty=true ⇒ 仍注入", async () => {
@@ -615,5 +627,95 @@ for (const [name, fn] of pending) {
   if (typeof fn === "function") continue;
   // 防止重复 push
 }
+
+// ── 权威状态源：state_version 驱动替换（2026-12-11 审阅修正）──────
+//
+// 目标与记忆不同。记忆是"召回相关的旧经历"，新旧有交集是合理的；
+// 目标是"当前应该推进什么"，**库是唯一权威**。
+//
+// 交集判据会漏掉这种情况：
+//   第一次注入：A(active) + B(active)
+//   Alpha 放弃 A → A(retired) + B(active)
+//   新旧有交集（B）⇒ 旧注入不退 ⇒ 模型上下文里 A 还写着 active —— 那是错的。
+//
+// ⇒ 判据改成"目标库的权威版本号变没变"。
+
+test("assessGoalWorkset：force=true 时即使 id 全重叠也判定该换", () => {
+  const s = makeSession("force1", { goalInjections: [{ text: "旧目标", ids: ["gl_a", "gl_b"] }] });
+  const r = assessGoalWorkset(s, { currentIds: ["gl_a", "gl_b"], force: true });
+  assert.equal(r.stale, true, "权威版本变了就该换，不看 id 交集");
+  assert.equal(r.reason, "goal_store_version_changed");
+});
+
+test("assessGoalWorkset：force=false 时 id 重叠 ⇒ 不退（保留旧判据）", () => {
+  const s = makeSession("force2", { goalInjections: [{ text: "旧目标", ids: ["gl_a", "gl_b"] }] });
+  const r = assessGoalWorkset(s, { currentIds: ["gl_a", "gl_b"], force: false });
+  assert.equal(r.stale, false);
+});
+
+test("exitStaleGoalWorkset：force=true ⇒ 真的替换旧的", () => {
+  const s = makeSession("force3", { goalInjections: [{ text: "旧目标", ids: ["gl_a", "gl_b"] }] });
+  const r = exitStaleGoalWorkset(s, { currentIds: ["gl_a", "gl_b"], force: true });
+  assert.equal(r.boundary, true);
+  assert.equal(r.retired, 1);
+  assert.equal(r.reason, "goal_store_version_changed");
+});
+
+test("composeGoalInjection：state_version 变了 ⇒ 触发替换（force）", async () => {
+  const s = makeSession("ver1", { userMessages: ["继续"] });
+  const cache = new FakeCache();
+  let version = "ge_1:1";
+  const cli = fakeCli({
+    injection: () => ({
+      ok: true,
+      root_text: "## 根目标：improve_long_term_net_return",
+      branch_text: "## 当前目标分支\n- [gl_a] 方向A",
+      state_version: version,
+      used_tokens: 10,
+    }),
+  });
+
+  const first = await composeGoalInjection({ session: s, cache, cliFn: cli });
+  assert.ok(first);
+
+  // 版本没变 ⇒ 不重复注入（去重生效）
+  const second = await composeGoalInjection({ session: s, cache, cliFn: cli });
+  assert.equal(second, null, "版本没变且文本没变 ⇒ 跳过");
+
+  // 版本变了 ⇒ 重新注入
+  version = "ge_2:2";
+  const third = await composeGoalInjection({ session: s, cache, cliFn: cli });
+  assert.ok(third, "版本变了要重新注入");
+});
+
+test("composeGoalInjection：注入内容包含根目标与分支两段", async () => {
+  const s = makeSession("ver2", { userMessages: ["继续"] });
+  const cache = new FakeCache();
+  const cli = fakeCli({
+    injection: {
+      ok: true,
+      root_text: "## 根目标：improve_long_term_net_return",
+      branch_text: "## 当前目标分支\n- [gl_a] 方向A",
+      state_version: "ge_1:1",
+      used_tokens: 10,
+    },
+  });
+  const msg = await composeGoalInjection({ session: s, cache, cliFn: cli });
+  const text = textOf(msg);
+  assert.match(text, /根目标：improve_long_term_net_return/);
+  assert.match(text, /当前目标分支/);
+  assert.match(text, /gl_a/);
+});
+
+test("composeGoalInjection：兼容旧版 CLI（只有 text，没有分开）", async () => {
+  const s = makeSession("ver3", { userMessages: ["继续"] });
+  const cache = new FakeCache();
+  const cli = fakeCli({
+    injection: { ok: true, text: "## 根目标：x\n\n## 当前目标分支\n- [gl_a] A", used_tokens: 10 },
+  });
+  const msg = await composeGoalInjection({ session: s, cache, cliFn: cli });
+  assert.ok(msg, "旧版 CLI 也要能注入");
+  assert.match(textOf(msg), /gl_a/);
+});
 
 await runAll();
