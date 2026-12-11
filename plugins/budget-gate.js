@@ -65,10 +65,20 @@
  */
 import { execFile } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { promisify } from "node:util";
 import { Service } from "@deepseek-ai/cordis";
 
 const execFileAsync = promisify(execFile);
+
+/** 本机主机名（用于标记预留的持有者；跨机共享账本时据此判断能不能判死活）。 */
+function hostName() {
+  try {
+    return hostname();
+  } catch {
+    return "unknown";
+  }
+}
 
 export const BUDGET_GATE_DEFAULTS = Object.freeze({
   enabled: true,
@@ -420,6 +430,14 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
               est_input: estInput, max_output: maxOutput,
               // 估算明细——事后按模型校准系数时要用。
               breakdown: est.breakdown,
+              // ⚠️ 持有者身份——用于**回收**"进程已死"的 held 预留。
+              //   预留发生在迭代开始时；若那之后进程被杀（超时/kill/重启），
+              //   结算跑不到 ⇒ 预留永远停在 held ⇒ 额度被假占用。
+              //   （实测：小白马账本里挂着一笔 109,506 token 的 held，calls=0。）
+              //   回收判据是"持有者进程是否还活着"，**不是**按时间盲放——
+              //   请求可能已发出并产生消耗，只是结算没跑到。
+              owner_pid: process.pid,
+              owner_host: hostName(),
             }),
           ]);
           reservationId = out.reservation_id;
