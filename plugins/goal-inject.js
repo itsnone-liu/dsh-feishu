@@ -547,7 +547,9 @@ export class GoalInject extends Service {
       PYTHONUNBUFFERED: "1",
     };
     // 防御：只在配置给出了对应路径时才注入环境变量
-    if (cfg.goalsDb) env.CI_GOALS_DB = cfg.goalsDb;
+    // ⚠️ 配置里的 goalsDb 只在**没设环境变量**时生效——
+    // 否则运维想临时指向一个副本（验收/排查）时无法覆盖。
+    if (cfg.goalsDb && !env.CI_GOALS_DB) env.CI_GOALS_DB = cfg.goalsDb;
     if (cfg.dshV3Root) env.DSH_V3_ROOT = cfg.dshV3Root;
 
     const allArgs = ["-m", "ci.v3.goal_cli", subcommand, ...args];

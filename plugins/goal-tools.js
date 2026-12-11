@@ -267,7 +267,9 @@ export function installGoalTools(ctx, config = {}) {
   /** CLI 所需的环境变量。 */
   const env = () => {
     const e = { ...process.env, DSH_V3_ROOT: cfg.dshV3Root };
-    if (cfg.goalsDb) e.CI_GOALS_DB = cfg.goalsDb;
+    // ⚠️ 配置里的 goalsDb 只在**没设环境变量**时生效——
+    // 否则运维想临时指向一个副本（验收/排查）时无法覆盖。
+    if (cfg.goalsDb && !e.CI_GOALS_DB) e.CI_GOALS_DB = cfg.goalsDb;
     return e;
   };
 
