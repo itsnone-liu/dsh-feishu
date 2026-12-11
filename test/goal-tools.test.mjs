@@ -13,6 +13,7 @@ import {
   installGoalTools,
   GOAL_TOOL_DEFAULTS,
   GoalTools,
+  truncateResult,
 } from "../plugins/goal-tools.js";
 
 let passed = 0;
@@ -314,3 +315,46 @@ test("工具描述传达关键语义", () => {
 });
 
 runAll();
+// ── 裁剪：按结构而不是按字符（2026-12-11 小白马实测发现的缺陷）──────
+//
+// 原来用 `JSON.stringify(out).slice(0, maxChars)` 裁剪，会从 JSON **中间**截断，
+// 产出**非法 JSON**：
+//   "SyntaxError: Bad control character in string literal in JSON at position 4000"
+// 模型拿到坏 JSON 只能当噪声丢掉 ⇒ 工具白调一次。
+// ⇒ 裁剪必须按**结构**（砍列表项）做，产出的始终是合法 JSON。
+
+test("结果超长时按结构裁剪，产出仍是合法 JSON（不能按字符切）", () => {
+  const big = {
+    ok: true,
+    goals: Array.from({ length: 30 }, (_, i) => ({
+      id: `gl_${i}`,
+      title: "很长的标题".repeat(30),
+      desired_state: "很长的期望状态".repeat(30),
+    })),
+  };
+  const text = truncateResult(big, 2000);
+  assert.doesNotThrow(() => JSON.parse(text), "裁剪后必须仍是合法 JSON");
+  const parsed = JSON.parse(text);
+  assert.ok(parsed.ok);
+  assert.ok(parsed.truncated, "必须说明已截断");
+  assert.ok(parsed.truncated.total > parsed.truncated.shown, "必须说明一共多少条");
+  assert.ok(text.length <= 2000, `裁剪后长度应不超过上限，实际 ${text.length}`);
+});
+
+test("未超长时原样返回（不添加截断标记）", () => {
+  const small = { ok: true, goals: [{ id: "gl_1", title: "短" }] };
+  const text = truncateResult(small, 4000);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.truncated, undefined);
+  assert.equal(parsed.goals.length, 1);
+});
+
+test("单条就超限时退到摘要（仍是合法 JSON，且说清怎么缩小范围）", () => {
+  const huge = { ok: true, goals: [{ id: "gl_x", title: "超长".repeat(2000) }] };
+  const text = truncateResult(huge, 500);
+  const parsed = JSON.parse(text);
+  assert.ok(parsed.ok);
+  assert.ok(parsed.truncated);
+  assert.ok(parsed.truncated.note.includes("goal_search") || parsed.truncated.note.includes("查询条件"));
+  assert.ok(text.length <= 500);
+});

@@ -133,10 +133,100 @@ function extractCliError(error) {
   return stderr || String(error?.message ?? error);
 }
 
-/** 裁剪超长文本。 */
-function truncate(text, max) {
+/**
+ * 按**结构**裁剪结果，而不是按字符切。
+ *
+ * ## 为什么不能按字符切
+ *
+ * ⚠️ 实测（2026-12-11，小白马 MINGT）：`JSON.stringify(out).slice(0, maxChars)`
+ * 会从 JSON 的**中间**截断，产出**非法 JSON**——
+ * "Bad control character in string literal in JSON at position 4000"。
+ * 模型拿到一段坏 JSON，只能当噪声丢掉，等于工具白调。
+ *
+ * ⇒ 改成：裁剪**列表项**（goals / events / tasks），保留 JSON 结构合法，
+ *   并在返回里注明"已截断、还有多少条"。
+ *
+ * @param payload CLI 返回的对象（必须含 ok:true）
+ * @param max 单次返回的字符上限
+ * @returns 仍然合法的 JSON 字符串
+ */
+function truncateResult(payload, max) {
+  const text = JSON.stringify(payload);
   if (!text || text.length <= max) return text;
-  return text.slice(0, max) + `\n\n…（已截断，原文 ${text.length} 字符）`;
+
+  // 先砍掉最长的列表（goals），因为它通常是主体。
+  for (const key of ["goals", "events", "tasks", "children"]) {
+    if (!Array.isArray(payload[key]) || payload[key].length === 0) continue;
+    const list = payload[key];
+    let kept = list.length - 1;
+    while (kept > 0) {
+      const candidate = { ...payload, [key]: list.slice(0, kept) };
+      candidate.truncated = {
+        field: key,
+        shown: kept,
+        total: list.length,
+        note: `已截断：${key} 只返回前 ${kept} 条（共 ${list.length} 条），可用 goal_search 缩小范围或 goal_get 展开`,
+      };
+      if (JSON.stringify(candidate).length <= max) return JSON.stringify(candidate);
+      kept -= 1;
+    }
+    // 只剩一条也放不下 ⇒ 先砍列表里每项的**长文本字段**，
+    // 再退到"只报摘要"。这两步都保持 JSON 合法。
+    if (list.length === 1) {
+      const slimItem = slimGoalItem(list[0]);
+      const candidate = { ...payload, [key]: [slimItem] };
+      candidate.truncated = {
+        field: key,
+        shown: 1,
+        total: list.length,
+        note: `结果过大：已省略 ${key} 条目里的长文本字段（可用 goal_get 单独展开单条）`,
+      };
+      if (JSON.stringify(candidate).length <= max) return JSON.stringify(candidate);
+    }
+    const summary = {
+      ok: true,
+      truncated: {
+        field: key,
+        shown: 0,
+        total: list.length,
+        note: `结果过大：${key} 共 ${list.length} 条，单条即超过 ${max} 字符上限，请用更精确的查询条件或用 goal_search 缩小范围`,
+      },
+    };
+    return JSON.stringify(summary);
+  }
+
+  // 没有列表可砍（单个目标详情）⇒ 只留关键字段
+  const slim = {
+    ok: true,
+    goal: payload.goal ? slimGoalItem(payload.goal) : undefined,
+    truncated: { note: `结果超过 ${max} 字符，已省略部分字段（可用 goal_get 单独展开单条）` },
+  };
+  const slimText = JSON.stringify(slim);
+  if (slimText.length <= max) return slimText;
+  return JSON.stringify({
+    ok: true,
+    truncated: { note: `结果超过 ${max} 字符上限，请用更精确的查询条件` },
+  });
+}
+
+/**
+ * 砍掉目标条目里的**长文本字段**，保留标识性字段。
+ *
+ * id / title / status / parent_ids 是模型识别一条目标必需的；
+ * desired_state / why_contributes / falsifier_or_retire 可以事后用 goal_get 展开。
+ */
+function slimGoalItem(item) {
+  if (!item || typeof item !== "object") return item;
+  const out = {};
+  for (const key of ["id", "title", "status", "revision", "parent_ids", "updated_at"]) {
+    if (key in item) out[key] = item[key];
+  }
+  for (const key of ["desired_state", "why_contributes", "falsifier_or_retire"]) {
+    if (key in item && typeof item[key] === "string") {
+      out[key] = item[key].length > 200 ? `${item[key].slice(0, 200)}…（已截断）` : item[key];
+    }
+  }
+  return out;
 }
 
 /**
@@ -234,7 +324,7 @@ export function installGoalTools(ctx, config = {}) {
       const out = await runCli(["search", "--query", query, "--limit", String(limit)], exec);
       if (out?.ok === false) throw new Error(`goal_search: ${out.error}`);
       console.log(`[goal-tools] search "${query.slice(0, 30)}" → ${out.goals?.length ?? 0} 条`);
-      return truncate(JSON.stringify(out), cfg.maxChars);
+      return truncateResult(out, cfg.maxChars);
     },
   };
 
@@ -262,7 +352,7 @@ export function installGoalTools(ctx, config = {}) {
       const out = await runCli(["get", "--id", goalId], exec);
       if (out?.ok === false) throw new Error(`goal_get: ${out.error}`);
       console.log(`[goal-tools] get ${goalId} (${out.goal?.status ?? "?"})`);
-      return truncate(JSON.stringify(out), cfg.maxChars);
+      return truncateResult(out, cfg.maxChars);
     },
   };
 
@@ -349,7 +439,7 @@ export function installGoalTools(ctx, config = {}) {
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_propose: ${out.error}`);
       console.log(`[goal-tools] propose → ${out.goal?.id ?? "?"} (${out.goal?.status ?? "?"})`);
-      return truncate(JSON.stringify(out), cfg.maxChars);
+      return truncateResult(out, cfg.maxChars);
     },
   };
 
@@ -430,7 +520,7 @@ export function installGoalTools(ctx, config = {}) {
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_revise: ${out.error}`);
       console.log(`[goal-tools] revise ${goalId} revision=${out.goal?.revision ?? "?"}`);
-      return truncate(JSON.stringify(out), cfg.maxChars);
+      return truncateResult(out, cfg.maxChars);
     },
   };
 
@@ -480,7 +570,7 @@ export function installGoalTools(ctx, config = {}) {
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_set_status: ${out.error}`);
       console.log(`[goal-tools] set_status ${goalId} → ${status} (was ${out.goal?.status ?? "?"})`);
-      return truncate(JSON.stringify(out), cfg.maxChars);
+      return truncateResult(out, cfg.maxChars);
     },
   };
 
@@ -549,4 +639,4 @@ export class GoalTools extends Service {
 }
 
 export default GoalTools;
-export { DEFAULTS as GOAL_TOOL_DEFAULTS };
+export { DEFAULTS as GOAL_TOOL_DEFAULTS, truncateResult };
