@@ -1,0 +1,7 @@
+# B2-1 探针：记录每一次 agent/request waterfall 事件。
+# 用法：dsh --profile headless --patch <此文件> "<任务>"
+- insert:
+    - id: request-probe
+      name: D:\dsh\ci\probe-agent-request.js
+      config:
+        enabled: true
