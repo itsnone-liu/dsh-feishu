@@ -117,18 +117,82 @@ test("监听器**不是** async 函数（waterfall 不 await 监听器返回值�
 // ── 2. 输入估算 ─────────────────────────────────────────────────
 
 test("估算输入 token：文本 + system + tools 都算进去", () => {
-  const est = estimateInputTokens({
+  const { tokens } = estimateInputTokens({
     messages: [{ role: "user", content: [{ type: "text", text: "x".repeat(400) }] }],
     system: "y".repeat(200),
     tools: [{ name: "t", description: "z".repeat(200) }],
-  }, 3);
+  }, { charsPerToken: 3 });
   // (400 + 200 + 约 220) / 3 ≈ 273
-  assert.ok(est > 250 && est < 320, `估算值 ${est} 不在预期区间`);
+  assert.ok(tokens > 250 && tokens < 320, `估算值 ${tokens} 不在预期区间`);
 });
 
 test("估算输入 token：空消息不崩", () => {
-  assert.equal(estimateInputTokens({}, 3), 0);
-  assert.equal(estimateInputTokens({ messages: [] }, 3), 0);
+  assert.equal(estimateInputTokens({}, { charsPerToken: 3 }).tokens, 0);
+  assert.equal(estimateInputTokens({ messages: [] }, { charsPerToken: 3 }).tokens, 0);
+});
+
+test("默认系数是 2（保守上界），不是 3", () => {
+  // ⚠️ 2026-12-12 用户指出：charsPerToken=3 不是上界 ⇒ 改成 2。
+  assert.equal(BUDGET_GATE_DEFAULTS.charsPerToken, 2);
+  // 兜底 maxTokens 也调大（options.maxTokens 常为 null ⇒ 真上界看不见）。
+  assert.ok(BUDGET_GATE_DEFAULTS.defaultMaxTokens >= 16384);
+});
+
+test("工具调用参数计入估算", () => {
+  const withTool = estimateInputTokens({
+    messages: [{ role: "assistant", content: [
+      { type: "tool-call", id: "t1", name: "read_file", arguments: "y".repeat(600) },
+    ] }],
+  }, { charsPerToken: 3 });
+  const without = estimateInputTokens({
+    messages: [{ role: "assistant", content: [] }],
+  }, { charsPerToken: 3 });
+  assert.ok(withTool.tokens > without.tokens + 150,
+    `工具参数应计入：${withTool.tokens} vs ${without.tokens}`);
+});
+
+test("工具返回结果计入估算", () => {
+  const withResult = estimateInputTokens({
+    messages: [{ role: "user", content: [
+      { type: "tool-result", toolCallId: "t1", content: "z".repeat(600) },
+    ] }],
+  }, { charsPerToken: 3 });
+  const without = estimateInputTokens({
+    messages: [{ role: "user", content: [] }],
+  }, { charsPerToken: 3 });
+  assert.ok(withResult.tokens > without.tokens + 150);
+});
+
+test("图片按保守占位计入", () => {
+  const withImage = estimateInputTokens({
+    messages: [{ role: "user", content: [{ type: "image", attachment: { id: "a" } }] }],
+  }, { charsPerToken: 3, imageTokens: 1500 });
+  assert.ok(withImage.tokens >= 1500, `图片应占 ${withImage.tokens} token`);
+});
+
+test("估算返回明细（供事后按模型校准）", () => {
+  const est = estimateInputTokens({
+    messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+    system: "sys",
+  }, { charsPerToken: 2 });
+  assert.ok(est.breakdown, "必须返回 breakdown");
+  assert.equal(est.breakdown.messages, 1);
+  assert.ok(est.breakdown.totalChars > 0);
+  assert.equal(est.breakdown.charsPerToken, 2);
+});
+
+test("每条消息有固定开销", () => {
+  const one = estimateInputTokens({
+    messages: [{ role: "user", content: [{ type: "text", text: "x" }] }],
+  }, { charsPerToken: 1000, messageOverhead: 4 }).tokens;
+  const three = estimateInputTokens({
+    messages: [
+      { role: "user", content: [{ type: "text", text: "x" }] },
+      { role: "user", content: [{ type: "text", text: "x" }] },
+      { role: "user", content: [{ type: "text", text: "x" }] },
+    ],
+  }, { charsPerToken: 1000, messageOverhead: 4 }).tokens;
+  assert.equal(three - one, 8, "多两条消息应多 8 token 开销");
 });
 
 // ── 3. 预留 → 结算的完整链路 ────────────────────────────────────
@@ -305,6 +369,48 @@ test("结算失败不许把请求搞崩", async () => {
   const got = [];
   for await (const c of stream) got.push(c);
   assert.equal(got.length, 2, "结算失败不应影响 chunk 透传");
+});
+
+// ── 5b. 偏差记录（2026-12-12 用户要求） ──────────────────────────
+
+test("结算时记录偏差（实际 vs 预留），并写进 note", async () => {
+  const { ctx, listener } = fakeCtx();
+  const exec = fakeExec((args) => {
+    if (args[2] === "reserve") return { ok: true, reservation_id: "r1", reserved: 2000 };
+    return { ok: true, status: "settled", charged: 5000, released: -3000 };
+  });
+  installBudgetGate(ctx, {}, { execFile: exec });
+
+  const stream = listener()(options(), () =>
+    chunkStream([
+      { type: "usage", usage: { inputTokens: 4500, outputTokens: 500 } },
+      { type: "finish", reason: { kind: "stop" } },
+    ]));
+  for await (const _ of stream) { /* drain */ }
+
+  const settleCall = exec.calls.find((c) => c.args[2] === "settle");
+  const note = settleCall.args[settleCall.args.indexOf("--note") + 1] ?? "";
+  assert.ok(note.includes("超预留"), `note 应记录超预留：${note}`);
+  assert.ok(note.includes("3000"), `note 应写明超了多少：${note}`);
+});
+
+test("预留时把估算明细写进 meta（供事后校准）", async () => {
+  const { ctx, listener } = fakeCtx();
+  const exec = fakeExec((args) => {
+    if (args[2] === "reserve") return { ok: true, reservation_id: "r1", reserved: 100 };
+    return { ok: true, status: "settled", charged: 10 };
+  });
+  installBudgetGate(ctx, {}, { execFile: exec });
+
+  const stream = listener()(options(), () =>
+    chunkStream([{ type: "usage", usage: { inputTokens: 10, outputTokens: 1 } }]));
+  for await (const _ of stream) { /* drain */ }
+
+  const reserveCall = exec.calls.find((c) => c.args[2] === "reserve");
+  const meta = JSON.parse(reserveCall.args[reserveCall.args.indexOf("--meta") + 1]);
+  assert.ok(meta.breakdown, "meta 必须带估算明细");
+  assert.ok("totalChars" in meta.breakdown);
+  assert.equal(typeof meta.est_input, "number");
 });
 
 // ── 6. session/title 也要计入 ────────────────────────────────────

@@ -700,7 +700,18 @@ export class GoalInject extends Service {
     // 无法被察觉（§2 的原话）。
     //
     // ⇒ strictRoot=true 时传 --strict-root：读不到就让 CLI 失败。
-    if (cfg.strictRoot) allArgs.unshift("--strict-root");
+    //
+    // ⚠️⚠️ 2026-12-12 修（小白马 alpha 自主唤醒实测）：这个开关**必须放在
+    //    `-m <module>` 之后**。
+    //    原来写的是 `allArgs.unshift("--strict-root")` ⇒ 变成
+    //        python --strict-root -m ci.v3.goal_cli injection ...
+    //    ⇒ Python 把它当成**自己的**命令行选项，命令行是
+    //        "Unknown option: --strict-root"，**goal_cli 根本没被调用**。
+    //    ⇒ 目标注入静默失效（"CLI injection 返回非 ok: null"），
+    //      而根目标也就没被注入——正是 strictRoot 要防的那种"看不见的错误"。
+    //    正确位置：`python -m ci.v3.goal_cli --strict-root injection ...`
+    //    （goal_cli 的 main() 自己会把 "--strict-root" 从 argv 里摘出来）。
+    if (cfg.strictRoot) allArgs.splice(2, 0, "--strict-root");
 
     try {
       const { stdout } = await execFileAsync(cfg.pythonBin, allArgs, {

@@ -82,13 +82,27 @@ export const BUDGET_GATE_DEFAULTS = Object.freeze({
   /**
    * 估算输入 token 的字符→token 系数。
    *
-   * ⚠️ 这是**保守上界**用的启发式：CJK 实际约 1.5–2 字/token，
-   * 英文约 4 字/token。取 3 是"宁可高估"的折中——高估只影响"更早触顶"，
+   * ⚠️ 这是**保守上界**用的启发式：中文实际约 1.5–2 字/token，
+   * 英文约 4 字/token。取 2 是"宁可高估"的折中——高估只影响"更早触顶"，
    * 低估会让额度被超发。结算时按真实 usage 释放差额。
+   *
+   * ⚠️ 2026-12-12 用户指出：原来的 3 **不是上界** ⇒ 改成 2，
+   * 并补齐了工具调用/工具结果/图片的计量（见 estimateInputTokens）。
    */
-  charsPerToken: 3,
-  /** maxTokens 缺省时的兜底预留（options.maxTokens 常常是 undefined）。 */
-  defaultMaxTokens: 8192,
+  charsPerToken: 2,
+  /** 单张图片的保守 token 占位。 */
+  imageTokens: 1500,
+  /** 每条消息的固定开销（role + 分隔符 + 块包装）。 */
+  messageOverhead: 4,
+  /**
+   * maxTokens 缺省时的兜底预留。
+   *
+   * ⚠️ `options.maxTokens` 常常是 null——当 adapter 自己拥有默认值时
+   * （`adapterDefaults.maxTokens === true`），请求里就没有这个字段，
+   * 真实的上界由 provider 决定、我们看不见。
+   * ⇒ 这里取**明确偏大**的兜底（16384），宁可早触顶。
+   */
+  defaultMaxTokens: 16384,
   /** 单次 CLI 调用超时（毫秒）。 */
   timeoutMs: 20_000,
   /** 观测日志（JSONL）。空 ⇒ 不写。 */
@@ -128,24 +142,128 @@ export function extractCliError(error) {
   return stderr || String(error?.message ?? error);
 }
 
-/** 估算一个请求的输入 token 数（保守上界）。 */
-export function estimateInputTokens(options, charsPerToken = 3) {
-  let chars = 0;
+/**
+ * 估算一个请求的输入 token 数——**保守上界**。
+ *
+ * ## 为什么必须保守（2026-12-12 用户指出）
+ *
+ * 原来的实现是"字符数 / 3"。那不是上界：
+ * · 中文约 1.5–2 字/token，代码与 JSON 更密；
+ * · 工具调用参数、工具返回结果、图片都没算全；
+ * · `options.maxTokens` 常常是 null（adapter 自己拥有默认值）⇒
+ *   预留用的输出上界是**编的**。
+ *
+ * ⇒ 实际消耗可能明显超过预留，于是"预留事务不超发"并不等于
+ *   "真实消耗不超每日上限"（`settle()` 允许 charged > reserved）。
+ *
+ * ## 现在的做法
+ *
+ * 1. **字符 → token 用更保守的系数**（默认 2，对应"每 2 字至少 1 token"）。
+ *    中文实际约 1.5 字/token ⇒ 2 是留了余量的上界。
+ * 2. **算全所有内容块**：text / reasoning / tool-call（名字+参数）/
+ *    tool-result（结果文本）/ tool-addition / tool-removal / image / file。
+ * 3. **每条消息加固定开销**（role + 分隔符 + 块包装）。
+ * 4. **图片按保守占位计**（默认 1500 token/张，可配）。
+ * 5. **输出上界**：优先 `options.maxTokens`；缺失时用 `defaultMaxTokens`；
+ *    都没有时用一个**明确偏大**的兜底（默认 16384）而不是 8192。
+ *
+ * 估算**不可能完全准确**（没有真 tokenizer）⇒ 它的作用是
+ * "让预留不至于明显偏低"，真正的兜底是 §settle 的超发处理。
+ *
+ * @param options - `GenerateOptions`
+ * @param cfg - 见 BUDGET_GATE_DEFAULTS（charsPerToken / imageTokens / messageOverhead / defaultMaxTokens）
+ * @returns {tokens, breakdown} 估算值与明细（明细写进账本 meta，便于事后校准）
+ */
+export function estimateInputTokens(options, cfg = {}) {
+  const charsPerToken = Math.max(1, Number(cfg.charsPerToken ?? 3) || 3);
+  const imageTokens = Number(cfg.imageTokens ?? 1500) || 1500;
+  const messageOverhead = Number(cfg.messageOverhead ?? 4) || 4;
+
+  let textChars = 0;
+  let toolChars = 0;
+  let images = 0;
+  let messages = 0;
+
   for (const m of options?.messages ?? []) {
+    messages += 1;
     const c = m?.content;
-    if (typeof c === "string") chars += c.length;
-    else if (Array.isArray(c)) {
+    if (typeof c === "string") {
+      textChars += c.length;
+    } else if (Array.isArray(c)) {
       for (const b of c) {
-        if (typeof b?.text === "string") chars += b.text.length;
-        else if (typeof b?.thinking === "string") chars += b.thinking.length;
-        else if (b?.type === "image") chars += 1000; // 视觉 token 的粗略占位
+        switch (b?.type) {
+          case "text":
+          case "reasoning":
+            if (typeof b.text === "string") textChars += b.text.length;
+            break;
+          case "tool-call":
+            // 工具名 + 原始参数 JSON 都要发给模型。
+            if (typeof b.name === "string") toolChars += b.name.length;
+            if (typeof b.arguments === "string") toolChars += b.arguments.length;
+            break;
+          case "tool-result":
+            // 工具返回结果（有的实现用 text，有的用 content 数组）。
+            if (typeof b.text === "string") toolChars += b.text.length;
+            else if (typeof b.content === "string") toolChars += b.content.length;
+            else if (Array.isArray(b.content)) {
+              for (const inner of b.content) {
+                if (typeof inner?.text === "string") toolChars += inner.text.length;
+              }
+            }
+            break;
+          case "tool-addition":
+          case "tool-removal":
+            if (typeof b.toolName === "string") toolChars += b.toolName.length;
+            break;
+          case "image":
+            images += 1;
+            break;
+          case "file":
+            // 文件以 handle 文本发给模型（名字 + 大小 + 路径）。
+            toolChars += 200;
+            break;
+          default:
+            // 未知块：按 JSON 长度保守计（总比漏掉好）。
+            try {
+              toolChars += JSON.stringify(b).length;
+            } catch {
+              /* 循环引用等：跳过 */
+            }
+        }
       }
     }
   }
-  if (typeof options?.system === "string") chars += options.system.length;
-  // 工具 schema 也要发给模型 —— 计进去。
-  for (const t of options?.tools ?? []) chars += JSON.stringify(t).length;
-  return Math.ceil(chars / Math.max(1, charsPerToken));
+
+  if (typeof options?.system === "string") textChars += options.system.length;
+
+  // 工具 schema 每次请求都要重发。
+  let toolSchemaChars = 0;
+  for (const t of options?.tools ?? []) {
+    try {
+      toolSchemaChars += JSON.stringify(t).length;
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  const totalChars = textChars + toolChars + toolSchemaChars;
+  const tokens =
+    Math.ceil(totalChars / charsPerToken) +
+    messages * messageOverhead +
+    images * imageTokens;
+
+  return {
+    tokens,
+    breakdown: {
+      textChars,
+      toolChars,
+      toolSchemaChars,
+      totalChars,
+      messages,
+      images,
+      charsPerToken,
+    },
+  };
 }
 
 /**
@@ -239,7 +357,17 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
     }
     if (meta.provider) args.push("--provider", meta.provider);
     if (meta.model) args.push("--model", meta.model);
-    const note = forcedNote || (hasUsage ? "" : "usage 缺失，按预留额计入");
+
+    // ⚠️ 偏差记录（2026-12-12 用户要求）：
+    //   "记录每次实际消耗与预留额度之间的偏差" ⇒ 事后能按模型校准估算系数。
+    //   实际消耗 > 预留 ⇒ 这就是"估算偏低"的信号，要能查出来。
+    const actual = hasUsage
+      ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+      : reserved;
+    const deviation = actual - reserved;
+    const note = forcedNote ||
+      (hasUsage ? "" : "usage 缺失，按预留额计入") +
+      (deviation > 0 ? `；超预留 ${deviation} token` : "");
     if (note) args.push("--note", note);
 
     try {
@@ -249,10 +377,14 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
         charged: out.charged, released: out.released, status: out.status,
         provider: meta.provider, model: meta.model, purpose: meta.purpose,
         hasUsage, finished, elapsedMs: now() - startedAt, reserved,
+        // 偏差：正数 = 实际超过预留（估算偏低）；负数 = 预留过多。
+        deviation, deviationRatio: reserved > 0 ? +(actual / reserved).toFixed(3) : null,
       });
+      return { out, deviation, actual };
     } catch (err) {
       // 结算失败不许把请求搞崩——但要留下线索。
       log({ at: now(), kind: "settle-error", reservationId, error: String(err?.message ?? err) });
+      return { out: null, deviation: null, actual: null };
     }
   }
 
@@ -264,8 +396,11 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
       const provider = options?.provider ?? "";
       const model = options?.model ?? "";
       const purpose = options?.purpose ?? null;
-      const estInput = estimateInputTokens(options, cfg.charsPerToken);
-      const maxOutput = Number(options?.maxTokens ?? cfg.defaultMaxTokens) || cfg.defaultMaxTokens;
+      const est = estimateInputTokens(options, cfg);
+      const estInput = est.tokens;
+      // ⚠️ options.maxTokens 常常是 null（adapter 自己拥有默认值）。
+      //    真实上界看不见 ⇒ 用明确偏大的兜底（cfg.defaultMaxTokens）。
+      const maxOutput = Number(options?.maxTokens ?? 0) || cfg.defaultMaxTokens;
       const meta = { provider, model, purpose };
 
       // ⚠️ 监听器**不能是 async**（见文件头"坑 1"）。
@@ -283,6 +418,8 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
             "--meta", JSON.stringify({
               provider, model, purpose,
               est_input: estInput, max_output: maxOutput,
+              // 估算明细——事后按模型校准系数时要用。
+              breakdown: est.breakdown,
             }),
           ]);
           reservationId = out.reservation_id;
@@ -290,6 +427,7 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
           log({
             at: startedAt, kind: "reserve", reservationId, reserved,
             provider, model, purpose, estInput, maxOutput,
+            breakdown: est.breakdown,
           });
         } catch (err) {
           // 额度不足 / 账本不可达 ⇒ 否决这次请求（物理请求 0）。
