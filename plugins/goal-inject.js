@@ -113,6 +113,21 @@ const DEFAULTS = Object.freeze({
   worksetExit: true,
   /** 一次最多替换多少条旧注入。 */
   worksetMaxReplacements: 20,
+  /**
+   * 是否用 --strict-root 调 CLI（权威根目标读不到 ⇒ 显式失败，不套用默认值）。
+   *
+   * ⚠️ 2026-12-11 审阅修正：CLI 侧已经有 --strict-root，但插件一直没传，
+   * 所以"严格根目标校验能力已实现、正式自主运行的强制校验尚未接通"。
+   *
+   * 什么时候该开：
+   *   - **自主运行入口（B2-3 自主唤醒）必须开**——那时没有用户在场，
+   *     根目标错了就要立刻停下并报告，而不是默默用默认值跑一整天。
+   *   - 交互式会话可以先不开（用户在场时他会发现方向不对）。
+   *
+   * 开着时根目标读不到 ⇒ 本轮不注入目标上下文（但**不阻止回合**），
+   * 并打日志提示。这是有意的：注入失败不该让整个会话挂掉。
+   */
+  strictRoot: false,
 });
 
 const CONFIG_KEYS = new Set(Object.keys(DEFAULTS));
@@ -264,16 +279,49 @@ function collectGoalInjectionGroups(session) {
     const text = textOf(message);
     if (!text || text === GOAL_RETIRED_TEXT) continue;
     const ids = decodeGoalIds(source.summary);
+    // ⚠️ 2026-12-11 审阅修正：版本号要一起带出来。
+    //
+    // 恢复会话时（DSH 重启 /resume），进程内的 cache 是空的，
+    // 但 surface 里还留着**旧的目标注入**。如果只看内存 cache，
+    // 就以为"没有旧注入"，于是新注入会与旧注入**并存**——
+    // 而旧注入里的目标状态可能是过期的（比如某个目标已经 retired）。
+    //
+    // ⇒ 版本号存在 source.summary 里（持久化），恢复后也能读到。
+    const version = decodeStateVersion(source.summary);
     const key = ids.size ? [...ids].sort().join(",") : `__no_ids__${seq}`;
     if (!buckets.has(key)) {
-      buckets.set(key, { items: [], ids: new Set(ids) });
+      buckets.set(key, { items: [], ids: new Set(ids), version });
       order.push(key);
     }
     const bucket = buckets.get(key);
     bucket.items.push({ seq, message, chars: text.length });
     for (const id of ids) bucket.ids.add(id);
+    if (!bucket.version && version) bucket.version = version;
   }
   return order.map((k) => buckets.get(k));
+}
+
+/**
+ * 从 surface 上找出**最近一次**目标注入所用的版本号。
+ *
+ * ## 为什么需要它（2026-12-11 审阅修正）
+ *
+ * 恢复会话时进程内的 cache 是空的，但 surface 里可能仍有旧的目标注入。
+ * 如果只看内存 cache，就会以为"没有旧注入"⇒ 不替换 ⇒
+ * 新旧注入并存，旧的那份可能写着**过期**的目标状态。
+ *
+ * ⇒ 恢复后要能从**持久化的 surface** 里读出上一版的版本号，
+ * 与当前版本比较：不同 ⇒ 替换旧注入。
+ *
+ * @returns {string} 版本号；没有旧注入 ⇒ 空串
+ */
+function lastInjectedStateVersion(session) {
+  const groups = collectGoalInjectionGroups(session);
+  let latest = "";
+  for (const g of groups) {
+    if (g.version) latest = g.version;
+  }
+  return latest;
 }
 
 /** replace 操作字段名的缓存（同 a1-workset 的探测机制）。 */
@@ -519,7 +567,14 @@ export async function composeGoalInjection({
   // 判据是 state_version，不是"新旧 id 有没有交集"——
   // 交集判据会漏掉"目标从 active 变 retired 但 id 还在集合里"的情况，
   // 那会让模型上下文里留着过期的 active 状态（那是错的）。
-  const versionChanged = hit && stateVersion && hit.stateVersion !== stateVersion;
+  //
+  // ⚠️ 2026-12-11 审阅修正：**恢复会话**时进程内的 cache 是空的，
+  // 但 surface 里还留着旧的目标注入。只看内存 cache 会以为"没有旧注入"
+  // ⇒ 不替换 ⇒ 新旧并存，旧的那份可能写着过期状态。
+  // ⇒ 所以"上一版版本号"从**持久化的 surface** 里读（source.summary 里有）。
+  const previousVersion = hit?.stateVersion || lastInjectedStateVersion(session);
+  const versionChanged = Boolean(previousVersion) && Boolean(stateVersion)
+    && previousVersion !== stateVersion;
   const needsReplace = versionChanged && cfg.worksetExit && typeof onTaskBoundary === "function";
 
   if (needsReplace) {
@@ -545,6 +600,7 @@ export async function composeGoalInjection({
 
   // 更新缓存
   cache.set(session, { fingerprint: fp, goalIds, text, stateVersion });
+
 
   console.log(
     `[goal-inject] inject goals=${goalIds.length} chars=${text.length} ` +
@@ -637,6 +693,14 @@ export class GoalInject extends Service {
     if (cfg.dshV3Root) env.DSH_V3_ROOT = cfg.dshV3Root;
 
     const allArgs = ["-m", "ci.v3.goal_cli", subcommand, ...args];
+    // ⚠️ 2026-12-11 审阅修正：正式自主运行必须用 --strict-root。
+    //
+    // 根目标是**用户设定的权威状态**。读不到时 CLI 会静默套用内置默认值，
+    // 于是 Agent 会朝一个**不是用户设的**目标自主投入资源，而且这个错误
+    // 无法被察觉（§2 的原话）。
+    //
+    // ⇒ strictRoot=true 时传 --strict-root：读不到就让 CLI 失败。
+    if (cfg.strictRoot) allArgs.unshift("--strict-root");
 
     try {
       const { stdout } = await execFileAsync(cfg.pythonBin, allArgs, {
@@ -667,8 +731,10 @@ export const Config = z.object({
   injectEmpty: z.boolean().default(DEFAULTS.injectEmpty),
   worksetExit: z.boolean().default(DEFAULTS.worksetExit),
   worksetMaxReplacements: z.number().step(1).min(0).default(DEFAULTS.worksetMaxReplacements),
+  strictRoot: z.boolean().default(DEFAULTS.strictRoot),
 });
 
 export default GoalInject;
 export { DEFAULTS, resolveConfig, extractGoalIds, encodeGoalIds, decodeGoalIds,
+  decodeStateVersion, lastInjectedStateVersion,
   collectGoalInjectionGroups, assessGoalWorkset, exitStaleGoalWorkset, fingerprint };

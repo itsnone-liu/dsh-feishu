@@ -1,0 +1,41 @@
+# B2-1b 探针 patch（本地处暑用）。
+#
+# 把模型指向本机 mock provider —— 那里在**物理 HTTP 层面**记录每一次请求，
+# 与 DSH 的事件系统完全独立 ⇒ 可以用来对账。
+#
+# ⚠️ llm-pi-ai 这行 base bundle 里已经有了 ⇒ 必须用**定向覆盖**（同 id），
+#    不能用 - insert:（会变成同 id 两项，DSH 会报
+#    "disabling profile plugin row ... cannot be validated"）。
+- id: llm-pi-ai
+  config:
+    providers:
+      mock-a:
+        apiKeyEnv: MOCK_PROVIDER_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:18791/v1
+        defaultContextWindow: 128000
+        models:
+          - id: mock-model-a
+            name: Mock Model A
+            contextWindow: 128000
+      mock-b:
+        apiKeyEnv: MOCK_PROVIDER_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:18792/v1
+        defaultContextWindow: 128000
+        models:
+          - id: mock-model-b
+            name: Mock Model B
+            contextWindow: 128000
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: mock-a
+    model: mock-model-a
+
+- insert:
+    - id: request-probe
+      name: /root/dsh-ws/dsh-feishu/pilot/probe-agent-request.js
+      config:
+        enabled: true

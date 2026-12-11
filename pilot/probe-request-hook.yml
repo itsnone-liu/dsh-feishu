@@ -1,7 +1,41 @@
-# B2-1 探针：记录每一次 agent/request waterfall 事件。
-# 用法：dsh --profile headless --patch <此文件> "<任务>"
+# B2-1b 探针 profile patch。
+#
+# 把模型指向本机的 mock provider —— 那里在**物理 HTTP 层面**记录每一次请求，
+# 与 DSH 的事件系统完全独立 ⇒ 可以用来对账。
+#
+# ⚠️ 插件路径必须在能解析 @deepseek-ai/cordis 的目录（应用根下面）。
 - insert:
     - id: request-probe
-      name: D:\dsh\ci\probe-agent-request.js
+      name: D:\dsh\dsh-app\probe-agent-request.js
       config:
         enabled: true
+
+    # 探针 provider：指向本机 mock。
+    # 两个 provider（mock-a / mock-b）用来测"自动 fallback 换 provider"。
+    - id: llm-pi-ai
+      config:
+        providers:
+          mock-a:
+            apiKeyEnv: MOCK_PROVIDER_KEY
+            api: openai-completions
+            baseURL: http://127.0.0.1:18791/v1
+            defaultContextWindow: 128000
+            models:
+              - id: mock-model-a
+                name: Mock Model A
+                contextWindow: 128000
+          mock-b:
+            apiKeyEnv: MOCK_PROVIDER_KEY
+            api: openai-completions
+            baseURL: http://127.0.0.1:18792/v1
+            defaultContextWindow: 128000
+            models:
+              - id: mock-model-b
+                name: Mock Model B
+                contextWindow: 128000
+
+    - id: agent-default-model
+      name: "@deepseek-ai/dsh-agent-default-model"
+      config:
+        provider: mock-a
+        model: mock-model-a

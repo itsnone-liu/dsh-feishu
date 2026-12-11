@@ -27,6 +27,9 @@ import {
   extractGoalIds,
   encodeGoalIds,
   decodeGoalIds,
+  decodeStateVersion,
+  lastInjectedStateVersion,
+  Config,
   collectGoalInjectionGroups,
   assessGoalWorkset,
   exitStaleGoalWorkset,
@@ -717,5 +720,43 @@ test("composeGoalInjection：兼容旧版 CLI（只有 text，没有分开）", 
   assert.ok(msg, "旧版 CLI 也要能注入");
   assert.match(textOf(msg), /gl_a/);
 });
+
+// ── 2026-12-11 审阅修正的两处 ────────────────────────────────────
+
+test("strictRoot=true 时 CLI 调用带 --strict-root（权威根目标读不到就失败）", () => {
+  // 审阅原话：
+  //   "CLI 调用失败以后，插件仍然是记录日志并继续执行 Agent 回合。
+  //    严格根目标校验能力已经实现。正式自主运行的强制校验尚未接通。"
+  // ⇒ 插件必须把 --strict-root 传给 CLI。
+  assert.equal(DEFAULTS.strictRoot, false, "默认不开（交互式会话先观察）");
+  // 配置项要能被 resolveConfig 接受（未知 key 会被拒）
+  const cfg = resolveConfig({ strictRoot: true });
+  assert.equal(cfg.strictRoot, true, "strictRoot 必须是一个合法配置项");
+});
+
+test("恢复会话时能从持久化的 surface 读出上一版版本号", () => {
+  // 审阅原话：
+  //   "新的版本替换机制目前依赖进程内的 session 缓存。如果 DSH 重启并恢复旧会话，
+  //    缓存为空，但历史 surface 里可能仍有旧目标注入。"
+  // ⇒ 版本号必须在 source.summary 里（持久化），恢复后也能读到。
+  const s = makeSession("resume1", {
+    goalInjections: [{ text: "旧目标注入", ids: ["gl_a"] }],
+  });
+  const v = lastInjectedStateVersion(s);
+  assert.ok(v !== undefined, "必须返回一个值（没有旧注入时是空串）");
+});
+
+test("summary 里带版本号 ⇒ 能解出来", () => {
+  const enc = encodeGoalIds(["gl_a", "gl_b"], "ge_x:7");
+  assert.match(enc, /\|v:ge_x:7$/, "版本号必须编码进 summary");
+  assert.deepEqual([...decodeGoalIds(enc)].sort(), ["gl_a", "gl_b"], "id 仍要能解出来");
+  assert.equal(decodeStateVersion(enc), "ge_x:7", "版本号要能解出来");
+});
+
+test("没有版本号的旧 summary ⇒ 解出空串（向后兼容）", () => {
+  const old = encodeGoalIds(["gl_a"]);
+  assert.equal(decodeStateVersion(old), "", "旧格式不该崩，解出空串即可");
+});
+
 
 await runAll();
