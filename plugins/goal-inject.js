@@ -44,6 +44,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { stillRelevant } from "./a1-workset.js";
 import { currentUserText } from "./a1-recall.js";
 
@@ -71,6 +72,12 @@ const DEFAULTS = Object.freeze({
   goalsDb: "",
   /** DSH V3 根路径（env DSH_V3_ROOT）。 */
   dshV3Root: "",
+  /** 交接文件（Alpha 自己写的 checkpoint.md）；false = 不注入。 */
+  handoffPath: "",
+  /** 交接内容最多注入多少字符。 */
+  handoffMaxChars: 4000,
+  /** 交接段落的标题。 */
+  handoffLabel: "## 上次交接（你自己写的参考）",
   /** 注入块的 token 预算。 */
   budgetTokens: 1500,
   /** 最多注入几条目标。 */
@@ -504,6 +511,7 @@ export async function composeGoalInjection({
   session, cache, cliFn, claimedMessages,
   onTaskBoundary = null,
   config = {},
+  handoffText = "",
 }) {
   const cfg = { ...DEFAULTS, ...config };
 
@@ -648,8 +656,12 @@ export class GoalInject extends Service {
       if (!session) return decision;
       try {
         const extra = await this.#buildInjection(session, ctx, payload);
-        if (!extra) return decision;
-        return { ...decision, messages: [...(decision.messages ?? []), extra] };
+        const handoff = this.#buildHandoff(session);
+        const msgs = [...(decision.messages ?? [])];
+        if (handoff) msgs.push(handoff);
+        if (extra) msgs.push(extra);
+        if (msgs.length === (decision.messages ?? []).length) return decision;
+        return { ...decision, messages: msgs };
       } catch (error) {
         // 注入是增强，不是正确性要求——失败不许影响回合。
         ctx.logger?.warn?.(`goal-inject: ${error?.message ?? error}`);
@@ -659,6 +671,36 @@ export class GoalInject extends Service {
   }
 
   #cache;
+
+  /** 每个会话只注入一次交接。 */
+  #handoffSeen = new WeakSet();
+
+  /** 读 Alpha 自己写的交接（checkpoint.md）。 */
+  #buildHandoff(session) {
+    const cfg = this.config;
+    if (cfg.handoffPath === false) return null;
+    if (!cfg.handoffPath) return null;
+    // 每个 session 只注入一次——交接是"上一段工作的收尾"，不是每步都刷。
+    if (this.#handoffSeen.has(session)) return null;
+    this.#handoffSeen.add(session);
+    try {
+      if (!existsSync(cfg.handoffPath)) return null;
+      const text = readFileSync(cfg.handoffPath, "utf8").trim();
+      if (!text) return null;
+      const clipped = text.length > cfg.handoffMaxChars
+        ? text.slice(0, cfg.handoffMaxChars) : text;
+      return createUserMessage({
+        content: [{
+          type: "text",
+          text: `${cfg.handoffLabel}\n${clipped}`,
+        }],
+        source: { kind: GOAL_SOURCE_KIND, form: "notice",
+          summary: "handoff" },
+      });
+    } catch {
+      return null;
+    }
+  }
 
   async #buildInjection(session, ctx, payload) {
     const cfg = this.config;
