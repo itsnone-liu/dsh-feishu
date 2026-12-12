@@ -18,8 +18,11 @@
  * @module dsh-feishu/plugins/goal-tools
  */
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { Service } from "@deepseek-ai/cordis";
+import { readRunScope } from "./run-scope.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -49,6 +52,8 @@ const DEFAULTS = Object.freeze({
   readOnly: false,
   /** cognitive-investor 仓库根——python -m ci.v3.goal_cli 需要在这里跑。 */
   repoRoot: "/root/project/workspace/cognitive-investor",
+  /** Alpha 的活动状态目录（run.json 在这里）。 */
+  activityDir: "",
   /** python 解释器。 */
   pythonBin: "python3",
   /** 目标库路径：空则交给 CLI 按 DSH_V3_ROOT/data/goals.db 自己解析。 */
@@ -305,16 +310,20 @@ export function installGoalTools(ctx, config = {}) {
   //    今天激活的目标不该泄漏到明天的会话。
   //    ⇒ 激活/查询都带 **scope**（= 当前 session id）。
   //    scope 由 `agent/pre-step` 捕获（那里拿得到 session）。
+  // ⚠️ scope = **Run**（不是 Session）。
+  //    R2-1：同一个 Run 切换 Session 时激活要延续；
+  //    开启独立的新 Run ⇒ 默认空工作集。
+  //    ⇒ 权威是 run.json 里的 run_id。
   let currentScope = "";
   try {
     ctx.on("agent/pre-step", (payload, next) => {
-      const sid = payload?.agent?.session?.id;
-      if (sid) currentScope = String(sid);
+      currentScope = readRunScope(cfg);
       return next();
     });
   } catch { /* 没有这个事件就用默认 scope */ }
 
   const scopeArg = () => (currentScope ? ["--scope", currentScope] : []);
+
 
   /** CLI 所需的环境变量。 */
   const env = () => {

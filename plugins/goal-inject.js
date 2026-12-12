@@ -39,6 +39,7 @@
  * @module dsh-feishu/plugins/goal-inject
  */
 import { Service } from "@deepseek-ai/cordis";
+import { readRunScope } from "./run-scope.mjs";
 import z from "@deepseek-ai/schemastery";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { execFile } from "node:child_process";
@@ -72,6 +73,8 @@ const DEFAULTS = Object.freeze({
   goalsDb: "",
   /** DSH V3 根路径（env DSH_V3_ROOT）。 */
   dshV3Root: "",
+  /** Alpha 活动状态目录（run.json 在这里）。 */
+  activityDir: "",
   /** 交接文件（Alpha 自己写的 checkpoint.md）；false = 不注入。 */
   handoffPath: "",
   /** 交接内容最多注入多少字符。 */
@@ -526,7 +529,9 @@ export async function composeGoalInjection({
     //（= 当前 Session ID），否则注入查的是 default 工作集，
     // 而激活写在 session-id 工作集里 —— **两边对不上**，
     // 表现为"激活了但注入里没有当前激活段"。
-    const scopeArgs = session?.id ? ["--scope", String(session.id)] : [];
+    // ⚠️ 作用域是 **Run**（不是 Session）—— 见 run-scope.mjs 的说明。
+    const runScope = readRunScope(cfg.activityDir ?? "");
+    const scopeArgs = runScope ? ["--scope", runScope] : [];
     injectionResult = await cliFn("injection", [
       "--budget-tokens", String(cfg.budgetTokens),
       "--max-goals", String(cfg.maxGoals),
