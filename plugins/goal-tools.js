@@ -301,6 +301,21 @@ export function installGoalTools(ctx, config = {}) {
     return null;
   }
 
+  // ⚠️ 2026-12-12（R1，用户指出）：激活是**认知活动的临时属性**——
+  //    今天激活的目标不该泄漏到明天的会话。
+  //    ⇒ 激活/查询都带 **scope**（= 当前 session id）。
+  //    scope 由 `agent/pre-step` 捕获（那里拿得到 session）。
+  let currentScope = "";
+  try {
+    ctx.on("agent/pre-step", (payload, next) => {
+      const sid = payload?.agent?.session?.id;
+      if (sid) currentScope = String(sid);
+      return next();
+    });
+  } catch { /* 没有这个事件就用默认 scope */ }
+
+  const scopeArg = () => (currentScope ? ["--scope", currentScope] : []);
+
   /** CLI 所需的环境变量。 */
   const env = () => {
     const e = { ...process.env, DSH_V3_ROOT: cfg.dshV3Root };
@@ -628,7 +643,7 @@ export function installGoalTools(ctx, config = {}) {
       const goalId = String(args.goal_id ?? "").trim();
       if (!goalId) throw new Error("goal_activate: goal_id 不能为空");
       if (!goalId.startsWith("gl_")) throw new Error("goal_activate: goal_id 格式不对，应以 gl_ 开头");
-      const cliArgs = ["activate", "--id", goalId];
+      const cliArgs = ["activate", "--id", goalId, ...scopeArg()];
       if (args.reason) cliArgs.push("--reason", String(args.reason));
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_activate: ${out.error}`);
@@ -654,7 +669,7 @@ export function installGoalTools(ctx, config = {}) {
       const goalId = String(args.goal_id ?? "").trim();
       if (!goalId) throw new Error("goal_deactivate: goal_id 不能为空");
       if (!goalId.startsWith("gl_")) throw new Error("goal_deactivate: goal_id 格式不对，应以 gl_ 开头");
-      const cliArgs = ["deactivate", "--id", goalId];
+      const cliArgs = ["deactivate", "--id", goalId, ...scopeArg()];
       if (args.reason) cliArgs.push("--reason", String(args.reason));
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_deactivate: ${out.error}`);
@@ -675,7 +690,7 @@ export function installGoalTools(ctx, config = {}) {
     },
     output: stringOutput,
     async execute(args, exec) {
-      const cliArgs = ["activated"];
+      const cliArgs = ["activated", ...scopeArg()];
       if (args.limit) cliArgs.push("--limit", String(args.limit));
       const out = await runCli(cliArgs, exec);
       if (out?.ok === false) throw new Error(`goal_activated: ${out.error}`);

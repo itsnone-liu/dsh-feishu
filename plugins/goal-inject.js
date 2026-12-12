@@ -514,9 +514,15 @@ export async function composeGoalInjection({
   // 调 CLI 的 injection 子命令拿注入块
   let injectionResult;
   try {
+    // ⚠️ 2026-12-12（R1）：注入必须和 `goal_activate` 用**同一个 scope**
+    //（= 当前 Session ID），否则注入查的是 default 工作集，
+    // 而激活写在 session-id 工作集里 —— **两边对不上**，
+    // 表现为"激活了但注入里没有当前激活段"。
+    const scopeArgs = session?.id ? ["--scope", String(session.id)] : [];
     injectionResult = await cliFn("injection", [
       "--budget-tokens", String(cfg.budgetTokens),
       "--max-goals", String(cfg.maxGoals),
+      ...scopeArgs,
     ]);
   } catch (error) {
     // 注入是增强，不是正确性要求——CLI 挂了 ⇒ 本轮不注入
