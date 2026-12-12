@@ -3,15 +3,16 @@
  *
  * 工具：
  * - activity_sleep：安排下一次醒来
- * - activity_wake_now：立刻继续（取消休眠）
- * - activity_handoff：保存交接
+ * - activity_wake_now：取消休眠，立刻继续
  * - activity_status：看当前 Run 与唤醒意图
+ * - activity_handoff：保存交接
  *
- * 边界：只写 Alpha 自己工作空间里的状态文件。
+ * 只写 Alpha 自己工作空间里的状态文件。
  * Runtime 读它们来执行，但不审批这些选择。
  */
 
 import { execFile } from "node:child_process";
+import { Service } from "@deepseek-ai/cordis";
 
 const DEFAULTS = Object.freeze({
   enabled: true,
@@ -19,114 +20,139 @@ const DEFAULTS = Object.freeze({
   activityDir: "",
 });
 
-export default class ActivityTools {
-  constructor() {
-    this.cfg = { ...DEFAULTS };
-  }
+function resolveTools(ctx) {
+  let tools = null;
+  try { tools = ctx.tools; } catch { /* 未提供 */ }
+  if (!tools) { try { tools = ctx.get?.("tools"); } catch { /* 同上 */ } }
+  return tools;
+}
 
-  /** 调 activity CLI（Python 侧实现文件读写与原子性）。 */
-  async runCli(args, exec) {
-    const { spawn } = await import("node:child_process");
-    const { promisify } = await import("node:util");
-    const run = promisify(spawn);
-    const out = await run("python", ["-m", "ci.v3.activity_cli", ...args], {
-      cwd: this.cfg.repoRoot,
-      env: { ...process.env, CI_ACTIVITY_DIR: this.cfg.activityDir },
+function runActivityCli(cfg, args) {
+  return new Promise((resolve) => {
+    execFile(
+      process.env.PYTHON_BIN || "python",
+      ["-m", "ci.v3.activity_cli", ...args],
+      {
+        cwd: cfg.repoRoot,
+        env: { ...process.env, CI_ACTIVITY_DIR: cfg.activityDir },
+      },
+      (err, stdout, stderr) => {
+        resolve({ rc: err ? 1 : 0, out: String(stdout || "").trim(),
+                  err: String(stderr || "").trim() });
+      },
+    );
+  });
+}
+
+function toolSleep(cfg) {
+  const desc = "安排下一次醒来的时间（你自己决定何时需要再思考）。";
+  return {
+    name: "activity_sleep",
+    description: desc,
+    output: stringOutput,
+    parameters: {
+      type: "object",
+      properties: {
+        at: { type: "string", description: "绝对时间 ISO" },
+        delay_seconds: { type: "number", description: "相对延迟（秒）" },
+        reason: { type: "string", description: "为什么下次要醒来" },
+      },
+    },
+    async execute(args) {
+      const cliArgs = ["sleep"];
+      if (args.at) cliArgs.push("--at", String(args.at));
+      if (args.delay_seconds) cliArgs.push("--delay-seconds", String(args.delay_seconds));
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+      const r = await runActivityCli(cfg, cliArgs);
+      return JSON.stringify(r);
+    },
+  };
+}
+
+function toolSimple(cfg, name, desc) {
+  return {
+    name,
+    description: desc,
+    output: stringOutput,
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      const r = await runActivityCli(cfg, [name.replace("activity_", "").replace("_", "-")]);
+      return JSON.stringify(r);
+    },
+  };
+}
+
+function toolHandoff(cfg) {
+  const desc = "保存交接：未完成工作、未解决问题、已排除路径。";
+  return {
+    name: "activity_handoff",
+    description: desc,
+    output: stringOutput,
+    parameters: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "交接内容" },
+      },
+      required: ["text"],
+    },
+    async execute(args) {
+      const r = await runActivityCli(cfg, ["handoff", "--text", String(args.text || "")]);
+      return JSON.stringify(r);
+    },
+  };
+}
+
+export function installActivityTools(ctx, config = {}) {
+  const cfg = { ...DEFAULTS, ...config };
+  if (cfg.enabled === false) return null;
+  const tools = resolveTools(ctx);
+  if (!tools || typeof tools.register !== "function") {
+    console.log("[activity-tools] not registered (tools service unavailable)");
+    return null;
+  }
+  for (const t of allTools(cfg)) tools.register(t);
+  console.log(`[activity-tools] registered ${allTools(cfg).length} tools`);
+  return tools;
+}
+
+function allTools(cfg) {
+  return [
+    toolSleep(cfg),
+    toolSimple(cfg, "activity_wake_now", "取消休眠，立刻继续。"),
+    toolSimple(cfg, "activity_status", "看当前 Run 与唤醒意图。"),
+    toolHandoff(cfg),
+  ];
+}
+
+export class ActivityTools extends Service {
+  constructor(ctx, config = {}) {
+    // Service 基类第二参数是**服务名**（不是 config）——漏掉会让插件静默不挂上。
+    super(ctx, "activityTools");
+    const cfg = {
+      ...DEFAULTS,
+      ...Object.fromEntries(
+        Object.entries(config ?? {}).filter(([, v]) => v !== undefined && v !== null),
+      ),
+    };
+    this.config = cfg;
+    console.log(`[activity-tools] plugin loaded (activityDir=${cfg.activityDir})`);
+    if (cfg.enabled === false) return;
+
+    ctx.inject(["tools"], (toolsCtx) => {
+      try {
+        installActivityTools(toolsCtx, cfg);
+      } catch (error) {
+        console.log(`[activity-tools] install failed: ${error?.message ?? error}`);
+      }
     });
-    return String(out.stdout || "").trim();
-  }
-
-  /** 工具定义。 */
-  tools() {
-    return [
-      this.sleepTool(),
-      this.wakeNowTool(),
-      this.statusTool(),
-      this.handoffTool(),
-    ];
-  }
-
-  sleepTool() {
-    const desc =
-      "安排下一次醒来的时间（你自己决定何时需要再思考）。";
-    const props = {
-      at: { type: "string", description: "绝对时间 ISO。" },
-      delay_seconds: { type: "number", description: "相对延迟（秒）。" },
-      reason: { type: "string", description: "为什么这个时间。" },
-      continuation: { type: "string", description: "醒来后怎么接。" },
-    };
-    return {
-      name: "activity_sleep",
-      description: desc,
-      parameters: { type: "object", properties: props, additionalProperties: false },
-      output: "string",
-      async execute(args, exec) {
-        const cliArgs = ["sleep"];
-        if (args.at) cliArgs.push("--at", String(args.at));
-        if (args.delay_seconds) {
-          cliArgs.push("--delay-seconds", String(args.delay_seconds));
-        }
-        if (args.reason) cliArgs.push("--reason", String(args.reason));
-        if (args.continuation) {
-          cliArgs.push("--continuation", String(args.continuation));
-        }
-        const out = await this.runCli(cliArgs, exec);
-        return JSON.stringify(out);
-      },
-    };
-  }
-
-  wakeNowTool() {
-    const desc = "取消休眠，立刻继续（不需要再等）。";
-    return {
-      name: "activity_wake_now",
-      description: desc,
-      parameters: { type: "object", properties: {}, additionalProperties: false },
-      async execute(args, exec) {
-        const out = await this.runCli(["wake-now"], exec);
-        return JSON.stringify(out);
-      },
-    };
-  }
-
-  statusTool() {
-    const desc = "看当前 Run 与唤醒意图（自己的活动状态）。";
-    return {
-      name: "activity_status",
-      description: desc,
-      parameters: { type: "object", properties: {} },
-      async execute(args, exec) {
-        const out = await this.runCli(["status"], exec);
-        return JSON.stringify(out);
-      },
-    };
-  }
-  handoffTool() {
-    const desc = "保存交接：未完成工作、未解决问题、已排除路径。";
-    return {
-      name: "activity_handoff",
-      description: desc,
-      parameters: {
-        type: "object",
-        properties: {
-          text: { type: "string", description: "交接内容" },
-        },
-        required: ["text"],
-      },
-      async execute(args, exec) {
-        const out = await this.runCli(["handoff", "--text", String(args.text || "")], exec);
-        return JSON.stringify(out);
-      },
-    };
-  }
-  /** 安装到 DSH 的 tools 服务。 */
-  install(toolsCtx, cfg) {
-    const merged = { ...this.cfg, ...cfg };
-    this.cfg = merged;
-    for (const tool of this.tools()) {
-      toolsCtx.registerTool(tool);
-    }
   }
 }
 
-export { DEFAULTS as ACTIVITY_TOOL_DEFAULTS };
+export default ActivityTools;
+
+/** 工具返回值是纯文本（模型直接读）。 */
+const stringOutput = {
+  schema: { type: "string" },
+  render: (_args, value) => [{ type: "text", text: value }],
+};
+
