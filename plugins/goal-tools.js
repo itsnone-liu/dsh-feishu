@@ -1,5 +1,6 @@
 /**
  * goal_search / goal_get / goal_propose / goal_revise / goal_set_status
+ * goal_activate / goal_deactivate / goal_activated（R1：激活 ≠ 存续状态）
  * —— Agent 可主动调用的目标管理工具（系统 B）。
  *
  * ## 与 memory-tools 的同构
@@ -589,6 +590,99 @@ export function installGoalTools(ctx, config = {}) {
     },
   };
 
+  // ── R1：goal_activate / goal_deactivate / goal_activated ──────────
+  //
+  // ⚠️ 为什么要有"激活"这个独立动作（用户 2026-12-12）：
+  //   目标的**存续状态**（值得长期追求）与**激活状态**（这次认知活动在关注）
+  //   是两件事。`goal_set_status` 改的是存续；`goal_activate` 改的是激活。
+  //   ⇒ 模型可以表达"这次先做这个"，而**不必**因此宣称它长期有效。
+
+  const ACTIVATE_DESCRIPTION =
+    "把目标放进当前工作集（激活）——表示这次认知活动在关注它。" +
+    "⚠️ 激活**不改变**目标的存续状态（goal_set_status 才是那个）：" +
+    "一个目标可以长期有效但这次不激活，也可以这次关注而尚未确认长期有效。" +
+    "退役的目标不能激活。";
+
+  const DEACTIVATE_DESCRIPTION =
+    "把目标移出当前工作集（取消激活）——这次不再关注它。" +
+    "⚠️ 同样**不改变**存续状态：长期有效的目标可以不激活。";
+
+  const ACTIVATED_DESCRIPTION =
+    "列出当前工作集（本次认知活动在关注哪些目标）。" +
+    "空的也是合法状态——不代表没有长期目标，只代表这次没选。";
+
+  const activateDef = {
+    name: "goal_activate",
+    description: ACTIVATE_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: { type: "string", description: "目标 id（以 gl_ 开头）。" },
+        reason: { type: "string", description: "可选：为什么这次关注它。" },
+      },
+      required: ["goal_id"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      if (!goalId) throw new Error("goal_activate: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_activate: goal_id 格式不对，应以 gl_ 开头");
+      const cliArgs = ["activate", "--id", goalId];
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_activate: ${out.error}`);
+      console.log(`[goal-tools] activate ${goalId} (status=${out.status ?? "?"})`);
+      return truncateResult(out, cfg.maxChars);
+    },
+  };
+
+  const deactivateDef = {
+    name: "goal_deactivate",
+    description: DEACTIVATE_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        goal_id: { type: "string", description: "目标 id（以 gl_ 开头）。" },
+        reason: { type: "string", description: "可选：为什么不关注它了。" },
+      },
+      required: ["goal_id"],
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const goalId = String(args.goal_id ?? "").trim();
+      if (!goalId) throw new Error("goal_deactivate: goal_id 不能为空");
+      if (!goalId.startsWith("gl_")) throw new Error("goal_deactivate: goal_id 格式不对，应以 gl_ 开头");
+      const cliArgs = ["deactivate", "--id", goalId];
+      if (args.reason) cliArgs.push("--reason", String(args.reason));
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_deactivate: ${out.error}`);
+      console.log(`[goal-tools] deactivate ${goalId}`);
+      return truncateResult(out, cfg.maxChars);
+    },
+  };
+
+  const activatedDef = {
+    name: "goal_activated",
+    description: ACTIVATED_DESCRIPTION,
+    parameters: {
+      type: "object",
+      properties: {
+        limit: { type: "string", description: "可选：最多返回几个（默认 20）。" },
+      },
+      additionalProperties: false,
+    },
+    output: stringOutput,
+    async execute(args, exec) {
+      const cliArgs = ["activated"];
+      if (args.limit) cliArgs.push("--limit", String(args.limit));
+      const out = await runCli(cliArgs, exec);
+      if (out?.ok === false) throw new Error(`goal_activated: ${out.error}`);
+      return truncateResult(out, cfg.maxChars);
+    },
+  };
+
   // ── 5. goal_set_status ────────────────────────────────────────────
 
   const setStatusDef = {
@@ -752,6 +846,9 @@ export function installGoalTools(ctx, config = {}) {
       tools.register(setStatusDef),
       tools.register(reparentDef),
       tools.register(mergeDef),
+      tools.register(activateDef),
+      tools.register(deactivateDef),
+      tools.register(activatedDef),
     );
   }
   ctx[INSTALLED].add("goal_search");
@@ -759,7 +856,8 @@ export function installGoalTools(ctx, config = {}) {
     readOnly
       ? "[goal-tools] registered goal_search, goal_get (readOnly — 写工具未注册)"
       : "[goal-tools] registered goal_search, goal_get, goal_propose, goal_revise, " +
-        "goal_set_status, goal_reparent, goal_merge",
+        "goal_set_status, goal_reparent, goal_merge, " +
+        "goal_activate, goal_deactivate, goal_activated",
   );
   return () => {
     for (const d of disposers) if (typeof d === "function") d();
