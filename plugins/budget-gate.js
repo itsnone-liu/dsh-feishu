@@ -83,6 +83,25 @@ function hostName() {
 export const BUDGET_GATE_DEFAULTS = Object.freeze({
   enabled: true,
   /**
+   * 计量模式（2026-12-12 审阅后新增）。
+   *
+   * - `"authoritative"`（默认，旧行为）：本插件**自己**预留 + 结算，
+   *   是模型消耗的**唯一计量权威**。
+   * - `"observe"`：**只观测，不记账**。仍然估算输入、仍然记日志、
+   *   仍然能在接近上限时**提前结束活动**（给模型一个提示），
+   *   但**不写账本**。
+   *
+   * ⚠️ 什么时候用 `"observe"`？
+   *   当**另一个组件已经是计量权威**时——例如"模型网关"
+   *   （它持有 provider 凭据，直接原子预留+结算）。
+   *   此时若本插件也记账 ⇒ **同一次物理请求被记两次**
+   *   （实测：账本里出现两条记录，一条记全量输入、一条记缓存增量，
+   *     总额虚高近一倍）。
+   *
+   * ⚠️ `"observe"` 模式**不提供否决权**（额度判断在权威那一侧）。
+   */
+  metering: "authoritative",
+  /**
    * 预算账本 CLI 所在的仓库根——`python -m ci.v3.budget_cli` 需要在这里跑。
    */
   repoRoot: "/root/project/workspace/cognitive-investor",
@@ -443,6 +462,35 @@ export function installBudgetGate(ctx, config = {}, deps = {}) {
       return (async function* gated() {
         let reservationId = null;
         let reserved = 0;
+
+        // ⚠️ 观测模式：**不记账**，只观测 + 提前提示。
+        //   （计量由权威那一侧负责——见 BUDGET_GATE_DEFAULTS.metering）
+        if (cfg.metering === "observe") {
+          log({
+            at: startedAt, kind: "observe", provider, model, purpose,
+            estInput, maxOutput, breakdown: est.breakdown,
+          });
+          const stream = next();
+          let usage = null;
+          let finished = false;
+          try {
+            for await (const chunk of stream) {
+              if (chunk?.type === "usage") usage = chunk.usage ?? null;
+              if (chunk?.type === "finish") finished = true;
+              yield chunk;
+            }
+          } catch (err) {
+            log({ at: startedAt, kind: "observe-error", provider, model, purpose,
+                  error: String(err?.message ?? err) });
+            throw err;
+          }
+          log({
+            at: startedAt, kind: "observe-done", provider, model, purpose,
+            finished, hasUsage: !!usage,
+          });
+          return;
+        }
+
         try {
           const out = await cli([
             "reserve",
