@@ -45,7 +45,7 @@
 import { createTransport } from '../src/transport/index.js';
 import { log, setLogFile } from '../src/log.js';
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 
 // ── 配置 ────────────────────────────────────────────────────────────────
@@ -244,7 +244,21 @@ async function main() {
         return;
       }
       if (!CFG.allowedOpenIds.includes(openId)) {
+        // ⚠️ **记录被拒的消息**（2026-12-13 实测踩到）：
+        //    静默丢弃 ⇒ 用户以为"Alpha 不理我"，
+        //    实际是 **open_id 按 app 维度生成** ⇒ 拿另一个 app 的 open_id
+        //    来配白名单 ⇒ 必然不匹配。
+        //    ⇒ 把实际的 openId 记下来，一眼能看出该配哪个。
         log.warn(`openId ${openId} not in allowlist, ignored`);
+        log.warn(`  allowed: ${CFG.allowedOpenIds.join(', ')}`);
+        log.warn(`  hint: open_id is per-app. Use the one THIS app sees.`);
+        try {
+          const rej = path.join(CFG.logFile.replace(/\.log$/, ''), 'rejected.jsonl');
+          appendFileSync(rej, JSON.stringify({
+            at: new Date().toISOString(), chatId, openId,
+            text: String(msg.text || '').slice(0, 200),
+          }) + '\n', 'utf8');
+        } catch { /* 记录失败不影响主流程 */ }
         return;
       }
       const text = String(msg.text || '').trim();
