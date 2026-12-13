@@ -150,6 +150,42 @@ function toolEvents(cfg) {
   };
 }
 
+function toolSay(cfg) {
+  const desc = "把你想告诉用户的话写进消息队列（由独立投递器发出去，不是模型直接调飞书）。"
+    + "你自己决定要不要说、说什么——这是**主动汇报/请求资源/说明进展**的出口。";
+  return {
+    name: "activity_say",
+    description: desc,
+    output: stringOutput,
+    parameters: {
+      type: "object",
+      properties: {
+        body: { type: "string", description: "要说的话（正文）" },
+        kind: {
+          type: "string",
+          enum: ["research", "finding", "anomaly", "resource_request", "report"],
+          description: "research=研究结果 finding=发现 anomaly=异常 "
+            + "resource_request=需要用户给资源/权限/信息 report=进展",
+        },
+        why_now: { type: "string", description: "为什么现在说（用户会看到）" },
+        dedup_key: { type: "string", description: "去重键：同一件事 7 天内只发一次" },
+        goal_id: { type: "string", description: "相关目标 id（可选）" },
+      },
+      required: ["body", "kind", "dedup_key"],
+    },
+    async execute(args) {
+      const cliArgs = ["say",
+        "--kind", String(args.kind || "report"),
+        "--body", String(args.body || ""),
+        "--dedup-key", String(args.dedup_key || "")];
+      if (args.why_now) cliArgs.push("--why-now", String(args.why_now));
+      if (args.goal_id) cliArgs.push("--goal-id", String(args.goal_id));
+      const r = await runActivityCli(cfg, cliArgs);
+      return JSON.stringify(r);
+    },
+  };
+}
+
 function allTools(cfg) {
   return [
     toolSleep(cfg),
@@ -158,6 +194,7 @@ function allTools(cfg) {
     toolHandoff(cfg),
     toolEnd(cfg),
     toolEvents(cfg),
+    toolSay(cfg),
   ];
 }
 
