@@ -45,7 +45,7 @@
 import { createTransport } from '../src/transport/index.js';
 import { log, setLogFile } from '../src/log.js';
 import { spawn } from 'node:child_process';
-import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 // ── 配置 ────────────────────────────────────────────────────────────────
@@ -68,7 +68,12 @@ const CFG = {
 const env = readEnv(process.env.ALPHA_FEISHU_ENV || 'D:\\dsh\\env\\alpha_feishu.env');
 const APP_ID = process.env.FEISHU_APP_ID || env.FEISHU_APP_ID || '';
 const APP_SECRET = process.env.FEISHU_APP_SECRET || env.FEISHU_APP_SECRET || '';
-const CHAT_ID = process.env.ALPHA_CHAT_ID || '';
+// 出站目标 chat。
+// ⚠️ 可以**留空**——桥会从第一条入站消息里学到 chatId
+//    （你给 bot 发第一条消息即可）。
+let CHAT_ID = process.env.ALPHA_CHAT_ID || '';
+const CHAT_FILE = process.env.ALPHA_CHAT_FILE
+  || 'D:\\dsh\\alpha\\work\\alpha_chat_id.txt';
 
 function readEnv(file) {
   const out = {};
@@ -152,7 +157,7 @@ function compose(row) {
 const sent = new Set();
 
 async function pump() {
-  if (!CHAT_ID) return;
+  if (!CHAT_ID) return;   // 还没学到 chat（你还没发过消息）
   const rows = await pendingOutbox();
   for (const row of rows) {
     if (sent.has(row.id)) continue;
@@ -174,9 +179,8 @@ async function main() {
     log.error('FEISHU_APP_ID / FEISHU_APP_SECRET not set');
     process.exit(2);
   }
-  if (!CHAT_ID) {
-    log.error('ALPHA_CHAT_ID not set (target chat for outbound messages)');
-    process.exit(2);
+  if (!CHAT_ID && existsSync(CHAT_FILE)) {
+    try { CHAT_ID = readFileSync(CHAT_FILE, 'utf8').trim(); } catch { }
   }
   log.setLevel(process.env.DSH_FEISHU_LOG || 'info');
   if (CFG.logFile && CFG.logFile !== 'none') setLogFile(CFG.logFile);
@@ -205,6 +209,12 @@ async function main() {
       const text = String(msg.text || '').trim();
       if (!text) return;
       log.info(`chat ${chatId}: ${text.slice(0, 60)}`);
+      // 记住这个 chat（Alpha 的话发回这里）
+      if (!CHAT_ID && chatId) {
+        CHAT_ID = chatId;
+        try { writeFileSync(CHAT_FILE, chatId, 'utf8'); } catch { }
+        log.info(`learned chat id = ${chatId}`);
+      }
       // ⚠️ 写**激活事件**，不是命令。Alpha 自己决定怎么用。
       const r = await writeEvent(text, 'feishu-alpha');
       if (r.code !== 0) log.error(`writeEvent failed: ${r.err || r.out}`);
