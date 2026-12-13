@@ -135,6 +135,21 @@ function toolEnd(cfg) {
   };
 }
 
+function toolEvents(cfg) {
+  const desc = "看有没有来自外部的激活事件（用户消息等）。"
+    + "它们是**激活**，不是任务指令——你自己决定要不要采纳、怎么用。";
+  return {
+    name: "activity_events",
+    description: desc,
+    output: stringOutput,
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      const r = await runActivityCli(cfg, ["events"]);
+      return JSON.stringify(r);
+    },
+  };
+}
+
 function allTools(cfg) {
   return [
     toolSleep(cfg),
@@ -142,6 +157,7 @@ function allTools(cfg) {
     toolSimple(cfg, "activity_status", "看当前 Run 与唤醒意图。"),
     toolHandoff(cfg),
     toolEnd(cfg),
+    toolEvents(cfg),
   ];
 }
 
