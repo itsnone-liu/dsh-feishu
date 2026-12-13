@@ -46,6 +46,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { stillRelevant } from "./a1-workset.js";
 import { currentUserText } from "./a1-recall.js";
 
@@ -74,6 +75,8 @@ const DEFAULTS = Object.freeze({
   /** DSH V3 根路径（env DSH_V3_ROOT）。 */
   dshV3Root: "",
   /** Alpha 活动状态目录（run.json 在这里）。 */
+  activityDir: "",
+  /** Alpha 的活动工作空间（external_events.jsonl 在这里）。 */
   activityDir: "",
   /** 交接文件（Alpha 自己写的 checkpoint.md）；false = 不注入。 */
   handoffPath: "",
@@ -662,7 +665,9 @@ export class GoalInject extends Service {
       try {
         const extra = await this.#buildInjection(session, ctx, payload);
         const handoff = this.#buildHandoff(session);
+        const events = this.#buildEvents(session);
         const msgs = [...(decision.messages ?? [])];
+        if (events) msgs.push(events);
         if (handoff) msgs.push(handoff);
         if (extra) msgs.push(extra);
         if (msgs.length === (decision.messages ?? []).length) return decision;
@@ -679,6 +684,55 @@ export class GoalInject extends Service {
 
   /** 每个会话只注入一次交接。 */
   #handoffSeen = new WeakSet();
+
+  /** 每个会话只注入一次外部激活事件。 */
+  #eventsSeen = new WeakSet();
+
+  /**
+   * 读**外部激活事件**（用户消息等）。
+   *
+   * ⚠️ **必须自动注入**（2026-12-13 Alpha 自己发现的缺陷）：
+   *    只提供 `activity_events` 工具是不够的——
+   *    Alpha 得先**想到**去调它，而模型不会凭空想到一个工具。
+   *    ⇒ 实测：用户连发三条消息，Alpha 完全没看见正文，
+   *      最后一条「？」被漏掉（它自己在推理里说
+   *      "消息正文不进 prompt，我得手工翻事件日志"）。
+   * ⇒ 事件正文必须**直接进上下文**。
+   */
+  #buildEvents(session) {
+    const cfg = this.config;
+    if (!cfg.activityDir) return null;
+    if (this.#eventsSeen.has(session)) return null;
+    this.#eventsSeen.add(session);
+    try {
+      const file = join(cfg.activityDir, "external_events.jsonl");
+      if (!existsSync(file)) return null;
+      const lines = readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
+      const pending = [];
+      for (const line of lines) {
+        try {
+          const rec = JSON.parse(line);
+          if (!rec?.consumed_at) pending.push(rec);
+        } catch { /* 坏行跳过 */ }
+      }
+      if (!pending.length) return null;
+      const parts = pending.map((r) => {
+        const t = String(r.text ?? "").trim();
+        return `- [${r.at ?? ""}] ${t}`;
+      });
+      return createUserMessage({
+        content: [{
+          type: "text",
+          text: `## 来自外部的激活事件（用户消息等）\n`
+            + `这些是**激活**，不是任务指令——你自己决定要不要采纳、怎么用。\n`
+            + parts.join("\n"),
+        }],
+        source: { kind: GOAL_SOURCE_KIND, form: "notice", summary: "external-events" },
+      });
+    } catch {
+      return null;
+    }
+  }
 
   /** 读 Alpha 自己写的交接（checkpoint.md）。 */
   #buildHandoff(session) {
