@@ -56,6 +56,11 @@ function toolSleep(cfg) {
         at: { type: "string", description: "绝对时间 ISO" },
         delay_seconds: { type: "number", description: "相对延迟（秒）" },
         reason: { type: "string", description: "为什么下次要醒来" },
+        continuation: {
+          type: "string",
+          enum: ["continue", "new_session", "end"],
+          description: "下次醒来怎么接续：continue=继续当前会话；new_session=交接并开新会话；end=结束本次活动（下次是新的 Run）",
+        },
       },
     },
     async execute(args) {
@@ -63,6 +68,7 @@ function toolSleep(cfg) {
       if (args.at) cliArgs.push("--at", String(args.at));
       if (args.delay_seconds) cliArgs.push("--delay-seconds", String(args.delay_seconds));
       if (args.reason) cliArgs.push("--reason", String(args.reason));
+      if (args.continuation) cliArgs.push("--continuation", String(args.continuation));
       const r = await runActivityCli(cfg, cliArgs);
       return JSON.stringify(r);
     },
@@ -115,12 +121,27 @@ export function installActivityTools(ctx, config = {}) {
   return tools;
 }
 
+function toolEnd(cfg) {
+  const desc = "结束本次活动（这次到此为止；下次醒来是新的 Run，工作集为空）。";
+  return {
+    name: "activity_end",
+    description: desc,
+    output: stringOutput,
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      const r = await runActivityCli(cfg, ["end"]);
+      return JSON.stringify(r);
+    },
+  };
+}
+
 function allTools(cfg) {
   return [
     toolSleep(cfg),
     toolSimple(cfg, "activity_wake_now", "取消休眠，立刻继续。"),
     toolSimple(cfg, "activity_status", "看当前 Run 与唤醒意图。"),
     toolHandoff(cfg),
+    toolEnd(cfg),
   ];
 }
 
