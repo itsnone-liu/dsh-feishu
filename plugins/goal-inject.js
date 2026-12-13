@@ -685,8 +685,8 @@ export class GoalInject extends Service {
   /** 每个会话只注入一次交接。 */
   #handoffSeen = new WeakSet();
 
-  /** 每个会话只注入一次外部激活事件。 */
-  #eventsSeen = new WeakSet();
+  /** session id → 已注入的事件 id 集合（避免同一条重复注入）。 */
+  #eventsInjected = new Map();
 
   /**
    * 读**外部激活事件**（用户消息等）。
@@ -702,8 +702,17 @@ export class GoalInject extends Service {
   #buildEvents(session) {
     const cfg = this.config;
     if (!cfg.activityDir) return null;
-    if (this.#eventsSeen.has(session)) return null;
-    this.#eventsSeen.add(session);
+    // ⚠️ **不要按 session 去重**（2026-12-13 实测踩到）：
+    //    Alpha 的 Session 会**跨回合存活**，而你可能连发多条消息。
+    //    按 session 去重 ⇒ 第二条及以后的消息**永远不被注入**。
+    // ⇒ 改成按**已注入的事件 id**去重 ⇒ 每条新消息都会进上下文，
+    //    但同一条不会被注入两次。
+    const seenKey = `${session?.id ?? "?"}`;
+    // ⚠️ **先检查有没有内容，再标记"已注入"**（2026-12-13 实测踩到）：
+    //    原来的顺序是「先 add 到 WeakSet，再看有没有待消费事件」。
+    //    ⇒ 第一轮调用时通常**没有**待消费事件（上一轮已消费完）
+    //    ⇒ 但 session 已被标记 ⇒ **后面到达的新消息永远不会被注入**。
+    //    ⇒ 表现为"Alpha 还得手工翻 external_events.jsonl"。
     try {
       const file = join(cfg.activityDir, "external_events.jsonl");
       if (!existsSync(file)) return null;
@@ -716,7 +725,13 @@ export class GoalInject extends Service {
         } catch { /* 坏行跳过 */ }
       }
       if (!pending.length) return null;
-      const parts = pending.map((r) => {
+      // ✅ 只注入**还没注入过**的事件（按 id）
+      const already = this.#eventsInjected.get(seenKey) ?? new Set();
+      const fresh = pending.filter((r) => !already.has(String(r.id ?? r.at ?? "")));
+      if (!fresh.length) return null;
+      for (const r of fresh) already.add(String(r.id ?? r.at ?? ""));
+      this.#eventsInjected.set(seenKey, already);
+      const parts = fresh.map((r) => {
         const t = String(r.text ?? "").trim();
         return `- [${r.at ?? ""}] ${t}`;
       });
