@@ -58,8 +58,17 @@ const CFG = {
   repoRoot: process.env.CI_REPO_ROOT || 'D:\\dsh\\ci\\cognitive-investor',
   python: process.env.PYTHON_BIN
     || 'C:\\Users\\dorgu\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe',
-  // 允许对话的 chat（白名单）；空 = 允许所有
+  /**
+   * 允许对话的 chat（**显式白名单**）。
+   * ⚠️ **空 = 拒绝所有**（2026-12-13 审阅指出：之前的"空 = 允许所有"
+   *    只适合调试，不适合长期自主 Agent 的正式入口）。
+   */
   allowedChats: (process.env.ALPHA_ALLOWED_CHATS || '').split(',').filter(Boolean),
+  /**
+   * 允许的发送者 open_id（**显式白名单**）。
+   * ⚠️ 空 = 拒绝所有。
+   */
+  allowedOpenIds: (process.env.ALPHA_ALLOWED_OPEN_IDS || '').split(',').filter(Boolean),
   // 投递轮询间隔（毫秒）
   pollMs: Number(process.env.ALPHA_POLL_MS || 15000),
   logFile: process.env.ALPHA_BRIDGE_LOG || 'D:\\dsh\\alpha\\logs\\alpha-bridge.log',
@@ -71,9 +80,13 @@ const APP_SECRET = process.env.FEISHU_APP_SECRET || env.FEISHU_APP_SECRET || '';
 // 出站目标 chat。
 // ⚠️ 可以**留空**——桥会从第一条入站消息里学到 chatId
 //    （你给 bot 发第一条消息即可）。
+/**
+ * 出站目标 chat。
+ * ⚠️ **只从配置读，不再从第一条消息"学习"**
+ *    （2026-12-13 审阅指出：学习是调试期的做法；
+ *      正式入口必须显式绑定 ⇒ 否则谁先发消息谁就成了对话对象）。
+ */
 let CHAT_ID = process.env.ALPHA_CHAT_ID || '';
-const CHAT_FILE = process.env.ALPHA_CHAT_FILE
-  || 'D:\\dsh\\alpha\\work\\alpha_chat_id.txt';
 
 function readEnv(file) {
   const out = {};
@@ -98,12 +111,21 @@ logToFile();
 
 // ── 收：你 → Alpha ──────────────────────────────────────────────────────
 
-/** 写一条外部激活事件。 */
-function writeEvent(text, source) {
-  return runCli(['-m', 'ci.v3.activity_cli', 'event',
+/**
+ * 写一条外部激活事件。
+ *
+ * ⚠️ **必须带飞书原始 message_id**（2026-12-13 审阅指出）：
+ *    事件 id 用它（而不是秒级时间戳）⇒
+ *    ① 同一秒内的多条消息能区分；
+ *    ② 飞书重投的同一条消息天然可去重。
+ */
+function writeEvent(text, source, messageId) {
+  const args = ['-m', 'ci.v3.activity_cli', 'event',
     '--kind', 'user_message',
     '--text', text,
-    '--source', source || 'feishu-alpha']);
+    '--source', source || 'feishu-alpha'];
+  if (messageId) args.push('--message-id', String(messageId));
+  return runCli(args);
 }
 
 function runCli(args) {
@@ -162,8 +184,13 @@ async function pump() {
   for (const row of rows) {
     if (sent.has(row.id)) continue;
     try {
-      const mid = await transport.sendText(CHAT_ID, compose(row));
-      await markSent(row.id, mid);
+      // ⚠️ sendText 返回的是**对象** `{ messageId }`（不是字符串）——
+      //    直接传会给 CLI 写成 "[object Object]"（Alpha 发现的附带 bug）。
+      const res = await transport.sendText(CHAT_ID, compose(row));
+      const mid = (res && typeof res === 'object')
+        ? (res.messageId || res.message_id || '')
+        : (res || '');
+      await markSent(row.id, String(mid));
       sent.add(row.id);
       log.info(`outbox delivered ${row.id} -> ${CHAT_ID}`);
     } catch (e) {
@@ -179,8 +206,17 @@ async function main() {
     log.error('FEISHU_APP_ID / FEISHU_APP_SECRET not set');
     process.exit(2);
   }
-  if (!CHAT_ID && existsSync(CHAT_FILE)) {
-    try { CHAT_ID = readFileSync(CHAT_FILE, 'utf8').trim(); } catch { }
+  if (!CHAT_ID) {
+    log.error('ALPHA_CHAT_ID not set (outbound target must be configured explicitly)');
+    process.exit(2);
+  }
+  if (!CFG.allowedChats.length) {
+    log.error('ALPHA_ALLOWED_CHATS is empty (would reject every message)');
+    process.exit(2);
+  }
+  if (!CFG.allowedOpenIds.length) {
+    log.error('ALPHA_ALLOWED_OPEN_IDS is empty (would reject every message)');
+    process.exit(2);
   }
   log.setLevel(process.env.DSH_FEISHU_LOG || 'info');
   if (CFG.logFile && CFG.logFile !== 'none') setLogFile(CFG.logFile);
@@ -195,28 +231,28 @@ async function main() {
     //    （通用桥的日志是 'sdk ws client started' ⇒ 它走的就是 sdk）。
     transport: 'sdk',
     groups: 'off',              // Alpha 只用私聊
-    allowedOpenIds: [],
+    allowedOpenIds: CFG.allowedOpenIds,
     voice: { enabled: false },
   });
 
   await transport.start({
     onMessage: async (msg) => {
       const chatId = msg.chatId || '';
-      if (CFG.allowedChats.length && !CFG.allowedChats.includes(chatId)) {
-        log.info(`chat ${chatId} not in allowlist, ignored`);
+      const openId = msg.openId || '';
+      if (!CFG.allowedChats.includes(chatId)) {
+        log.warn(`chat ${chatId} not in allowlist, ignored`);
+        return;
+      }
+      if (!CFG.allowedOpenIds.includes(openId)) {
+        log.warn(`openId ${openId} not in allowlist, ignored`);
         return;
       }
       const text = String(msg.text || '').trim();
       if (!text) return;
       log.info(`chat ${chatId}: ${text.slice(0, 60)}`);
-      // 记住这个 chat（Alpha 的话发回这里）
-      if (!CHAT_ID && chatId) {
-        CHAT_ID = chatId;
-        try { writeFileSync(CHAT_FILE, chatId, 'utf8'); } catch { }
-        log.info(`learned chat id = ${chatId}`);
-      }
+      log.info(`chat ${chatId} from ${openId}: accepted`);
       // ⚠️ 写**激活事件**，不是命令。Alpha 自己决定怎么用。
-      const r = await writeEvent(text, 'feishu-alpha');
+      const r = await writeEvent(text, 'feishu-alpha', msg.messageId || '');
       if (r.code !== 0) log.error(`writeEvent failed: ${r.err || r.out}`);
       else log.info('event written');
     },
